@@ -7,10 +7,14 @@ use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
 use glam::DVec3;
 use planetory::PlanetoryHeadlessPlugin;
-use planetory::game::player_camera::intersect_ray_sphere;
+use planetory::game::player_camera::{
+    MainPlanetCamera, PlayerEntity, intersect_ray_sphere, setup_player_and_camera,
+    step_player_physics_system, sync_camera_zoom_and_projection_system,
+};
 use planetory::game::state::{
     FloatingOriginRes, HarvestOrStrikeMsg, LaunchRocketMsg, PlaceBeltMsg, PlaceBuildingMsg,
-    SimWorldRes, SparsePersistenceMsg, WorldPos64,
+    PlayerControlState, SimWorldRes, SparsePersistenceMsg, WorldPos64,
+    sync_floating_origin_transforms_system,
 };
 use planetory::game::world_render::build_chunk_mesh;
 use planetory_sim::{
@@ -186,4 +190,86 @@ fn chunk_mesh_generation_bakes_environmental_scars_and_ray_hits_sphere() {
     let hit = intersect_ray_sphere(DVec3::new(3000.0, 0.0, 0.0), DVec3::NEG_X, cfg.radius);
     assert!(hit.is_some());
     assert!((hit.unwrap().length() - cfg.radius).abs() < 1e-6);
+}
+
+#[test]
+fn floating_origin_recenter_preserves_exact_relative_offsets_across_player_camera_and_chunks() {
+    let mut app = build_headless_test_app();
+    app.add_systems(Startup, setup_player_and_camera)
+        .add_systems(FixedUpdate, step_player_physics_system)
+        .add_systems(
+            PostUpdate,
+            sync_camera_zoom_and_projection_system
+                .after(sync_floating_origin_transforms_system)
+                .before(bevy::transform::TransformSystems::Propagate),
+        );
+
+    // Run initial update to spawn player + child camera at origin.
+    app.update();
+
+    let (chunk_world_pos, initial_player_dir) = {
+        let sim = app.world().resource::<SimWorldRes>();
+        let d = sim.world.player.dir;
+        let (east, _, _) = surface_basis(d);
+        let chunk_dir = (d + east * (320.0 / sim.world.config.radius)).normalize();
+        (sim.world.worldgen.ground_position(chunk_dir), d)
+    };
+
+    let chunk_ent = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            WorldPos64 {
+                pos: chunk_world_pos,
+                rot: glam::DQuat::IDENTITY,
+            },
+        ))
+        .id();
+
+    app.update();
+
+    // Teleport player well past recenter_threshold (128m) to trigger floating-origin shift.
+    let shifted_world_pos = {
+        let mut sim = app.world_mut().resource_mut::<SimWorldRes>();
+        let (east, _, _) = surface_basis(initial_player_dir);
+        let new_dir = (initial_player_dir + east * (260.0 / sim.world.config.radius)).normalize();
+        let new_pos = sim.world.worldgen.surface_or_sea_position(new_dir);
+        sim.world.player.dir = new_dir;
+        sim.world.player.pos = new_pos;
+        let mut control = app.world_mut().resource_mut::<PlayerControlState>();
+        control.target_zoom_distance = 25.0;
+        new_pos
+    };
+
+    app.update();
+
+    let origin = app.world().resource::<FloatingOriginRes>();
+    assert!(
+        origin.0.world_pos.distance(shifted_world_pos) < 35.0,
+        "floating origin should have recentered near player"
+    );
+
+    let player_ent = app
+        .world_mut()
+        .query_filtered::<Entity, With<PlayerEntity>>()
+        .single(app.world())
+        .unwrap();
+    let player_tf = *app.world().entity(player_ent).get::<Transform>().unwrap();
+    let chunk_tf = *app.world().entity(chunk_ent).get::<Transform>().unwrap();
+    let cam_gtf = *app
+        .world_mut()
+        .query_filtered::<&GlobalTransform, With<MainPlanetCamera>>()
+        .single(app.world())
+        .unwrap();
+
+    // Relative offset between player and nearby chunk must match exact f64 difference within f32 eps.
+    let expected_rel = (chunk_world_pos - shifted_world_pos).as_vec3();
+    let actual_rel = chunk_tf.translation - player_tf.translation;
+    assert!(
+        actual_rel.distance(expected_rel) < 1e-2,
+        "relative offset drifted across origin shift: actual={actual_rel:?} vs expected={expected_rel:?}"
+    );
+
+    // Camera GlobalTransform must reflect propagated PostUpdate transform relative to player.
+    assert!(cam_gtf.translation().distance(player_tf.translation) >= 1.7);
 }

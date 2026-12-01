@@ -10,7 +10,9 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
 use glam::{DMat3, DQuat, DVec3};
-use planetory_sim::{BuildingKind, great_circle_distance, surface_basis, surface_orientation};
+use planetory_sim::{
+    BuildingKind, WorldGenerator, great_circle_distance, surface_basis, surface_orientation,
+};
 
 use super::state::{
     CameraViewMode, FloatingOriginRes, HarvestOrStrikeMsg, PlaceBeltMsg, PlaceBuildingMsg,
@@ -102,6 +104,43 @@ pub const fn should_capture_cursor(cursor_locked: bool, ui: &UiOverlayState) -> 
         || ui.show_controls_help
         || ui.inspected_building_id.is_some();
     cursor_locked && !any_menu_open
+}
+
+/// Smoothly damps `current` toward `target` using frame-rate-independent exponential decay.
+#[must_use]
+pub fn exp_damp(current: f32, target: f32, lambda: f32, dt: f32) -> f32 {
+    let alpha = 1.0 - (-lambda * dt.max(0.0)).exp();
+    let next = current + (target - current) * alpha;
+    if (target - next).abs() < 1e-4 {
+        target
+    } else {
+        next
+    }
+}
+
+/// Computes `PerspectiveProjection::near` (`>= 0.15` on surface), scaling smoothly with altitude
+/// toward orbit to preserve depth-buffer precision across planetary scales.
+#[must_use]
+pub fn compute_camera_near_plane(camera_altitude_m: f64) -> f32 {
+    let alt = camera_altitude_m.max(0.0) as f32;
+    (0.15 + alt * 0.005).clamp(0.15, 25.0)
+}
+
+/// Clamps `candidate_cam_world` so its radial distance from the planet center is always
+/// `>= terrain_radius(camera_dir) + 1.75m`, preventing underground or sea-bed clipping.
+#[must_use]
+pub fn clamp_camera_above_terrain(candidate_cam_world: DVec3, worldgen: &WorldGenerator) -> DVec3 {
+    let cam_dir = candidate_cam_world.normalize_or_zero();
+    if cam_dir.length_squared() < 0.5 {
+        return candidate_cam_world;
+    }
+    let terrain_r = worldgen.surface_or_sea_position(cam_dir).length();
+    let min_cam_r = terrain_r + f64::from(EYE_HEIGHT_M);
+    if candidate_cam_world.length() < min_cam_r {
+        cam_dir * min_cam_r
+    } else {
+        candidate_cam_world
+    }
 }
 
 /// Spawns the meshless first-person player entity and attaches `Camera3d` as a child at `(0.0, 1.75, 0.0)`.
@@ -280,13 +319,13 @@ pub fn handle_player_input_system(
         control.pitch = apply_clamped_pitch(control.pitch, delta.y, 0.0032);
     }
 
-    // Optional pullback zoom from eye position `(0.0, 1.75, 0.0)` out to orbital view.
+    // Exponentially damped pullback zoom target from eye position `(0.0, 1.75, 0.0)` to orbit.
     if mouse_scroll.delta.y.abs() > 1e-4 && !ui.egui_wants_pointer {
-        let zoom_scale = (control.zoom_distance.max(4.0)) * 0.16;
-        control.zoom_distance =
-            (control.zoom_distance - mouse_scroll.delta.y * zoom_scale).clamp(0.0, 4800.0);
-        if control.zoom_distance < 2.2 {
-            control.zoom_distance = 0.0;
+        let zoom_scale = control.target_zoom_distance.max(4.0) * 0.16;
+        control.target_zoom_distance =
+            (control.target_zoom_distance - mouse_scroll.delta.y * zoom_scale).clamp(0.0, 4800.0);
+        if control.target_zoom_distance < 2.2 {
+            control.target_zoom_distance = 0.0;
         }
     }
 
@@ -497,16 +536,14 @@ fn dispatch_primary_click(
     }
 }
 
-/// Integrates spherical walking/jetpack movement along the planet surface normal,
-/// parallel-transports player `forward` against `local_up`, and updates the child `Camera3d`.
-pub fn update_player_and_camera_system(
-    time: Res<Time>,
+/// Fixed-timestep (`FixedUpdate`) player locomotion, spherical gravity/jetpack physics,
+/// and parallel-transport orientation update on `PlayerEntity`'s `WorldPos64`.
+pub fn step_player_physics_system(
+    time: Res<Time<Fixed>>,
     mut sim: ResMut<SimWorldRes>,
     mut control: ResMut<PlayerControlState>,
     ui: Res<UiOverlayState>,
-    origin: Res<FloatingOriginRes>,
-    mut q_player: Query<(&mut WorldPos64, &mut Transform), With<PlayerEntity>>,
-    mut q_cam: Query<&mut Transform, (With<MainPlanetCamera>, Without<PlayerEntity>)>,
+    mut q_player: Query<&mut WorldPos64, With<PlayerEntity>>,
 ) {
     let dt = f64::from(time.delta_secs().clamp(0.0, 0.05));
     let planet = sim.world.config;
@@ -563,46 +600,93 @@ pub fn update_player_and_camera_system(
     control.last_up = local_up;
 
     let player_rot = orientation_from_up_forward(local_up, control.forward);
-
-    if let Ok((mut player_wp, mut player_tf)) = q_player.single_mut() {
+    if let Ok(mut player_wp) = q_player.single_mut() {
         player_wp.pos = sim.world.player.pos;
         player_wp.rot = player_rot;
-        player_tf.translation = origin.0.world_to_local(sim.world.player.pos);
-        player_tf.rotation = player_rot.as_quat();
-    }
-
-    // 4. Position child `Camera3d` at eye height `(0.0, 1.75, 0.0)` with clamped local pitch.
-    if let Ok(mut cam_tf) = q_cam.single_mut() {
-        if let CameraViewMode::FollowRocket(rid) = control.view_mode
-            && let Some(rk) = sim.world.orbital.rockets.iter().find(|r| r.id == rid)
-        {
-            let up = rk.pos.normalize_or_zero();
-            let view_rot = surface_orientation(up, 0.0);
-            let back = (view_rot * DVec3::Z) * 42.0 + up * 16.0;
-            let world_cam = rk.pos + back;
-            let inv_player = player_rot.inverse();
-            let local_cam = (inv_player * (world_cam - sim.world.player.pos)).as_vec3();
-            let local_target = (inv_player * (rk.pos - sim.world.player.pos)).as_vec3();
-            let local_up_rocket = (inv_player * up).as_vec3();
-            *cam_tf =
-                Transform::from_translation(local_cam).looking_at(local_target, local_up_rocket);
-            return;
-        }
-
-        let eye = Vec3::new(0.0, EYE_HEIGHT_M, 0.0);
-        let pitch_rot = Quat::from_rotation_x(control.pitch);
-        if control.zoom_distance < 0.1 {
-            cam_tf.translation = eye;
-            cam_tf.rotation = pitch_rot;
-        } else {
-            let offset =
-                pitch_rot * Vec3::new(0.0, control.zoom_distance * 0.25, control.zoom_distance);
-            cam_tf.translation = eye + offset;
-            cam_tf.rotation = pitch_rot;
-        }
     }
 
     let _ = great_circle_distance;
+}
+
+/// Query alias for the child camera's local transform and perspective projection.
+type CameraTransformQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Transform, &'static mut Projection),
+    (With<MainPlanetCamera>, Without<PlayerEntity>),
+>;
+
+/// Runs in `PostUpdate` AFTER floating-origin recentering/transform sync and BEFORE
+/// `TransformSystems::Propagate`: exponentially damps zoom, clamps camera above terrain,
+/// and scales `PerspectiveProjection::near` cleanly with altitude.
+pub fn sync_camera_zoom_and_projection_system(
+    time: Res<Time>,
+    sim: Res<SimWorldRes>,
+    mut control: ResMut<PlayerControlState>,
+    q_player: Query<&WorldPos64, With<PlayerEntity>>,
+    mut q_cam: CameraTransformQuery,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.05);
+    control.zoom_distance = exp_damp(
+        control.zoom_distance,
+        control.target_zoom_distance,
+        10.0,
+        dt,
+    );
+
+    let Ok(player_wp) = q_player.single() else {
+        return;
+    };
+    let Ok((mut cam_tf, mut projection)) = q_cam.single_mut() else {
+        return;
+    };
+
+    let player_pos = player_wp.pos;
+    let player_rot = player_wp.rot;
+    let local_up = player_pos.normalize_or_zero();
+    let inv_player = player_rot.inverse();
+    let eye_world = player_pos + local_up * f64::from(EYE_HEIGHT_M);
+
+    let desired_cam_world = if let CameraViewMode::FollowRocket(rid) = control.view_mode
+        && let Some(rk) = sim.world.orbital.rockets.iter().find(|r| r.id == rid)
+    {
+        let up = rk.pos.normalize_or_zero();
+        let view_rot = surface_orientation(up, 0.0);
+        let back = (view_rot * DVec3::Z) * 42.0 + up * 16.0;
+        let world_cam = clamp_camera_above_terrain(rk.pos + back, &sim.world.worldgen);
+        let local_cam = (inv_player * (world_cam - player_pos)).as_vec3();
+        let local_target = (inv_player * (rk.pos - player_pos)).as_vec3();
+        let local_up_rocket = (inv_player * up).as_vec3();
+        *cam_tf = Transform::from_translation(local_cam).looking_at(local_target, local_up_rocket);
+        world_cam
+    } else {
+        let pitch_rot = Quat::from_rotation_x(control.pitch);
+        let desired = if control.zoom_distance < 0.05 {
+            eye_world
+        } else {
+            let local_offset =
+                pitch_rot * Vec3::new(0.0, control.zoom_distance * 0.25, control.zoom_distance);
+            eye_world + (player_rot * local_offset.as_dvec3())
+        };
+
+        let clamped_cam_world = clamp_camera_above_terrain(desired, &sim.world.worldgen);
+        let local_cam = (inv_player * (clamped_cam_world - player_pos)).as_vec3();
+        cam_tf.translation = local_cam;
+        if control.zoom_distance < 0.05 {
+            cam_tf.rotation = pitch_rot;
+        } else if clamped_cam_world.distance(desired) > 0.25 {
+            // If terrain clamp lifted the camera over a hill, aim smoothly back toward the player eye.
+            cam_tf.look_at(Vec3::new(0.0, EYE_HEIGHT_M, 0.0), Vec3::Y);
+        } else {
+            cam_tf.rotation = pitch_rot;
+        }
+        clamped_cam_world
+    };
+
+    let cam_alt = (desired_cam_world.length() - sim.world.config.radius).max(0.0);
+    if let Projection::Perspective(ref mut persp) = *projection {
+        persp.near = compute_camera_near_plane(cam_alt);
+    }
 }
 
 /// Ray-sphere intersection returning the nearest hit in front of `origin` (`t > 0`).
@@ -721,5 +805,38 @@ mod tests {
         let (cam_tf, child_of) = q_cam.get(world, cam_ent).unwrap();
         assert_eq!(child_of.parent(), player_ent);
         assert!((cam_tf.translation - Vec3::new(0.0, 1.75, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn camera_altitude_clamp_never_falls_below_terrain_plus_eye_height() {
+        let cfg = planetory_sim::PlanetConfig::default();
+        let worldgen = WorldGenerator::new(cfg);
+
+        for dir in [
+            DVec3::X,
+            -DVec3::X,
+            DVec3::Y,
+            -DVec3::Y,
+            DVec3::new(0.4, -0.7, 0.5).normalize(),
+            worldgen.find_safe_spawn_dir(),
+        ] {
+            let terrain_r = worldgen.surface_or_sea_position(dir).length();
+            // Underground candidate far below terrain surface.
+            let underground = dir * (terrain_r - 80.0);
+            let clamped = clamp_camera_above_terrain(underground, &worldgen);
+            assert!(
+                clamped.length() >= terrain_r + f64::from(EYE_HEIGHT_M) - 1e-6,
+                "camera clipped below terrain at {dir:?}"
+            );
+
+            // High-altitude orbital candidate stays untouched above surface.
+            let orbital = dir * (terrain_r + 900.0);
+            let orbital_clamped = clamp_camera_above_terrain(orbital, &worldgen);
+            assert!((orbital_clamped.length() - (terrain_r + 900.0)).abs() < 1e-6);
+        }
+
+        // Verify near-plane stays >= 0.15 on surface and scales smoothly with altitude.
+        assert!(compute_camera_near_plane(0.0) >= 0.15);
+        assert!(compute_camera_near_plane(2500.0) > compute_camera_near_plane(10.0));
     }
 }

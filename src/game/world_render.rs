@@ -22,9 +22,35 @@ use super::materials::{
     AtmosphereMaterial, AtmosphereUniform, OceanUniform, OceanWaterMaterial, PlanetTerrainMaterial,
     TerrainExtension, TerrainUniform,
 };
-use super::state::{FloatingOriginRes, SimWorldRes, WorldPos64};
+use super::state::{FloatingOriginRes, PlayerControlState, SimWorldRes, WorldPos64};
 
-/// Tracks active 3-tier LOD terrain chunks, instanced clutter roots, and planetary material handles.
+/// Downward skirt depth (meters toward planet center) along all 4 outer edges of every terrain chunk.
+pub const CHUNK_SKIRT_DEPTH_M: f64 = 4.0;
+
+/// Single active LOD tier assigned atomically to each chunk (prevents overlapping LOD z-fighting).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkLodTier {
+    Coarse = 4,
+    Mid = 14,
+    Near = 32,
+}
+
+impl ChunkLodTier {
+    /// Grid subdivisions per edge for this LOD tier.
+    #[must_use]
+    pub const fn subdivisions(self) -> usize {
+        self as usize
+    }
+}
+
+/// Active single-entity slot for one planetary cube-sphere chunk.
+pub struct ActiveChunkSlot {
+    pub entity: Entity,
+    pub tier: ChunkLodTier,
+    pub coarse_mesh: Handle<Mesh>,
+}
+
+/// Tracks active single-LOD chunk slots, instanced clutter roots, and planetary material handles.
 #[derive(Resource)]
 pub struct PlanetRenderHandles {
     pub surface_mat: Handle<PlanetTerrainMaterial>,
@@ -34,9 +60,7 @@ pub struct PlanetRenderHandles {
     pub grass_tuft_mat: Handle<StandardMaterial>,
     pub pebble_mesh: Handle<Mesh>,
     pub pebble_mat: Handle<StandardMaterial>,
-    pub coarse_chunks: HashMap<ChunkId, Entity>,
-    pub mid_chunks: HashMap<ChunkId, Entity>,
-    pub near_chunks: HashMap<ChunkId, Entity>,
+    pub chunks: HashMap<ChunkId, ActiveChunkSlot>,
     /// Tracks `(foundation_count, anchor_entity)` per active near-player clutter chunk.
     pub clutter_chunks: HashMap<ChunkId, (usize, Entity)>,
 }
@@ -116,24 +140,20 @@ pub fn setup_planet_environment(
         ..default()
     });
 
-    // Spawn all 1,536 coarse orbital chunks covering the seamless 3D globe.
-    let mut coarse_chunks = HashMap::new();
+    // Spawn all 1,536 coarse chunks (one single entity per ChunkId — zero LOD overlap).
+    let mut chunks = HashMap::new();
     for cid in ChunkId::all_chunks(planet.chunks_per_face) {
         let (mesh, center_world) =
             build_chunk_mesh(cid, 4, &sim.world.worldgen, sim.world.deltas.get(&cid), 0);
+        let coarse_handle = meshes.add(mesh);
         let entity = commands
             .spawn((
-                Mesh3d(meshes.add(mesh)),
+                Mesh3d(coarse_handle.clone()),
                 MeshMaterial3d(surface_mat.clone()),
                 Transform::default(),
                 WorldPos64 {
                     pos: center_world,
                     rot: DQuat::IDENTITY,
-                },
-                VisibilityRange {
-                    start_margin: 460.0..540.0,
-                    end_margin: 28000.0..30000.0,
-                    use_aabb: false,
                 },
                 TerrainChunkMesh {
                     chunk_id: cid,
@@ -141,7 +161,14 @@ pub fn setup_planet_environment(
                 },
             ))
             .id();
-        coarse_chunks.insert(cid, entity);
+        chunks.insert(
+            cid,
+            ActiveChunkSlot {
+                entity,
+                tier: ChunkLodTier::Coarse,
+                coarse_mesh: coarse_handle,
+            },
+        );
     }
 
     // Ocean sphere centered at planet origin (0,0,0) in f64 world space.
@@ -224,9 +251,7 @@ pub fn setup_planet_environment(
         grass_tuft_mat,
         pebble_mesh,
         pebble_mat,
-        coarse_chunks,
-        mid_chunks: HashMap::new(),
-        near_chunks: HashMap::new(),
+        chunks,
         clutter_chunks: HashMap::new(),
     });
 }
@@ -238,11 +263,12 @@ pub struct PlanetShaderMaterials<'w> {
     pub terrain: ResMut<'w, Assets<PlanetTerrainMaterial>>,
     pub atmo: ResMut<'w, Assets<AtmosphereMaterial>>,
     pub ocean: ResMut<'w, Assets<OceanWaterMaterial>>,
+    pub control: Res<'w, PlayerControlState>,
 }
 
-/// Streams 3-tier terrain LODs (`32x32` near ring, `14x14` mid ring, `4x4` orbital),
+/// Atomically swaps single-entity chunk LOD tiers (`32x32` near, `14x14` mid, `4x4` coarse),
 /// scatters instanced grass/pebble clutter on active near chunks, rebuilds dirty scar chunks,
-/// and updates planetary shader uniforms.
+/// and updates planetary shader uniforms relative to the current `FloatingOriginRes`.
 pub fn update_planet_chunks_and_shaders(
     mut commands: Commands,
     mut sim: ResMut<SimWorldRes>,
@@ -250,7 +276,7 @@ pub fn update_planet_chunks_and_shaders(
     mut handles: ResMut<PlanetRenderHandles>,
     mut assets: PlanetShaderMaterials,
     mut q_sun: Query<&mut Transform, With<DirectionalLight>>,
-    q_mesh_handles: Query<&Mesh3d>,
+    mut q_chunk_mesh: Query<(&mut Mesh3d, &mut TerrainChunkMesh)>,
 ) {
     let planet = sim.world.config;
     let sun_dir = sim.world.sun_dir().as_vec3();
@@ -307,56 +333,63 @@ pub fn update_planet_chunks_and_shaders(
         *building_counts.entry(b.chunk_id).or_default() += 1;
     }
 
-    // Stream mid-detail ring (14x14 within 560m) and high-resolution near ring (32x32 within 250m).
-    let active_mid_ids: HashSet<ChunkId> =
-        ChunkId::chunks_within_radius(sim.world.player.dir, 560.0, &planet)
+    // Determine single active LOD tier per chunk atomically (parent and child never overlap).
+    let cam_alt = (sim.world.player.pos.length() - planet.radius).max(0.0)
+        + f64::from(assets.control.zoom_distance);
+    let active_mid_ids: HashSet<ChunkId> = if cam_alt < 520.0 {
+        ChunkId::chunks_within_radius(sim.world.player.dir, 540.0, &planet)
             .into_iter()
-            .collect();
-    let active_near_ids: HashSet<ChunkId> =
-        ChunkId::chunks_within_radius(sim.world.player.dir, 250.0, &planet)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let active_near_ids: HashSet<ChunkId> = if cam_alt < 220.0 {
+        ChunkId::chunks_within_radius(sim.world.player.dir, 230.0, &planet)
             .into_iter()
-            .collect();
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
-    let h = &mut *handles;
-    despawn_stale_chunks(&mut commands, &mut h.mid_chunks, &active_mid_ids);
-    despawn_stale_chunks(&mut commands, &mut h.near_chunks, &active_near_ids);
-
-    spawn_missing_lod_chunks(
-        &mut commands,
-        &mut assets.meshes,
-        &h.surface_mat,
-        &mut h.mid_chunks,
-        &active_mid_ids,
-        14,
-        VisibilityRange {
-            start_margin: 185.0..235.0,
-            end_margin: 470.0..550.0,
-            use_aabb: false,
-        },
-        &sim,
-        &building_counts,
-    );
-    spawn_missing_lod_chunks(
-        &mut commands,
-        &mut assets.meshes,
-        &h.surface_mat,
-        &mut h.near_chunks,
-        &active_near_ids,
-        32,
-        VisibilityRange {
-            start_margin: 0.0..0.0,
-            end_margin: 190.0..240.0,
-            use_aabb: false,
-        },
-        &sim,
-        &building_counts,
-    );
+    for (&cid, slot) in &mut handles.chunks {
+        let desired = if active_near_ids.contains(&cid) {
+            ChunkLodTier::Near
+        } else if active_mid_ids.contains(&cid) {
+            ChunkLodTier::Mid
+        } else {
+            ChunkLodTier::Coarse
+        };
+        if desired != slot.tier
+            && let Ok((mut mesh_comp, mut chunk_comp)) = q_chunk_mesh.get_mut(slot.entity)
+        {
+            let new_handle = match desired {
+                ChunkLodTier::Coarse => slot.coarse_mesh.clone(),
+                ChunkLodTier::Mid | ChunkLodTier::Near => {
+                    let b_count = building_counts.get(&cid).copied().unwrap_or(0);
+                    let (new_mesh, _) = build_chunk_mesh(
+                        cid,
+                        desired.subdivisions(),
+                        &sim.world.worldgen,
+                        sim.world.deltas.get(&cid),
+                        b_count,
+                    );
+                    assets.meshes.add(new_mesh)
+                }
+            };
+            *mesh_comp = Mesh3d(new_handle);
+            chunk_comp.subdivisions = desired.subdivisions();
+            slot.tier = desired;
+        }
+    }
 
     // Sync instanced grass tufts & surface pebbles on active near-player chunks (<= 185m).
-    let active_clutter_ids: HashSet<ChunkId> =
+    let active_clutter_ids: HashSet<ChunkId> = if cam_alt < 190.0 {
         ChunkId::chunks_within_radius(sim.world.player.dir, 185.0, &planet)
             .into_iter()
-            .collect();
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let stale_clutter: Vec<ChunkId> = handles
         .clutter_chunks
         .keys()
@@ -398,85 +431,28 @@ pub fn update_planet_chunks_and_shaders(
     let unique_dirty: HashSet<ChunkId> = dirty_list.into_iter().collect();
     for cid in unique_dirty {
         let b_count = building_counts.get(&cid).copied().unwrap_or(0);
-        for (map, subdiv) in [
-            (&handles.coarse_chunks, 4usize),
-            (&handles.mid_chunks, 14usize),
-            (&handles.near_chunks, 32usize),
-        ] {
-            if let Some(&ent) = map.get(&cid)
-                && let Ok(mesh_handle) = q_mesh_handles.get(ent)
+        if let Some(slot) = handles.chunks.get(&cid) {
+            let (coarse_mesh, _) = build_chunk_mesh(
+                cid,
+                ChunkLodTier::Coarse.subdivisions(),
+                &sim.world.worldgen,
+                sim.world.deltas.get(&cid),
+                b_count,
+            );
+            let _ = assets.meshes.insert(slot.coarse_mesh.id(), coarse_mesh);
+            if slot.tier != ChunkLodTier::Coarse
+                && let Ok((mesh_comp, _)) = q_chunk_mesh.get(slot.entity)
             {
-                let (new_mesh, _) = build_chunk_mesh(
+                let (active_mesh, _) = build_chunk_mesh(
                     cid,
-                    subdiv,
+                    slot.tier.subdivisions(),
                     &sim.world.worldgen,
                     sim.world.deltas.get(&cid),
                     b_count,
                 );
-                let _ = assets.meshes.insert(mesh_handle.0.id(), new_mesh);
+                let _ = assets.meshes.insert(mesh_comp.0.id(), active_mesh);
             }
         }
-    }
-}
-
-fn despawn_stale_chunks(
-    commands: &mut Commands,
-    chunk_map: &mut HashMap<ChunkId, Entity>,
-    active: &HashSet<ChunkId>,
-) {
-    let stale: Vec<ChunkId> = chunk_map
-        .keys()
-        .copied()
-        .filter(|id| !active.contains(id))
-        .collect();
-    for cid in stale {
-        if let Some(ent) = chunk_map.remove(&cid) {
-            commands.entity(ent).despawn();
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_missing_lod_chunks(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    surface_mat: &Handle<PlanetTerrainMaterial>,
-    chunk_map: &mut HashMap<ChunkId, Entity>,
-    active: &HashSet<ChunkId>,
-    subdivisions: usize,
-    vis_range: VisibilityRange,
-    sim: &SimWorldRes,
-    building_counts: &HashMap<ChunkId, u32>,
-) {
-    for &cid in active {
-        if chunk_map.contains_key(&cid) {
-            continue;
-        }
-        let b_count = building_counts.get(&cid).copied().unwrap_or(0);
-        let (mesh, center_world) = build_chunk_mesh(
-            cid,
-            subdivisions,
-            &sim.world.worldgen,
-            sim.world.deltas.get(&cid),
-            b_count,
-        );
-        let ent = commands
-            .spawn((
-                Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(surface_mat.clone()),
-                Transform::default(),
-                WorldPos64 {
-                    pos: center_world,
-                    rot: DQuat::IDENTITY,
-                },
-                vis_range.clone(),
-                TerrainChunkMesh {
-                    chunk_id: cid,
-                    subdivisions,
-                },
-            ))
-            .id();
-        chunk_map.insert(cid, ent);
     }
 }
 
@@ -496,10 +472,12 @@ pub fn build_chunk_mesh(
     let center_world = worldgen.ground_position(center_dir);
 
     let grid = subdivisions + 1;
-    let mut positions = Vec::with_capacity(grid * grid);
-    let mut normals = Vec::with_capacity(grid * grid);
-    let mut uvs = Vec::with_capacity(grid * grid);
-    let mut colors = Vec::with_capacity(grid * grid);
+    let total_verts = grid * grid + 4 * grid;
+    let mut positions = Vec::with_capacity(total_verts);
+    let mut normals = Vec::with_capacity(total_verts);
+    let mut uvs = Vec::with_capacity(total_verts);
+    let mut colors = Vec::with_capacity(total_verts);
+    let mut vertex_dirs = Vec::with_capacity(grid * grid);
 
     let base_scar = delta.map_or(0.0_f32, |d| {
         let tree_scar = (d.cleared_trees.len() as f32 / 14.0).min(0.65);
@@ -516,6 +494,7 @@ pub fn build_chunk_mesh(
             let world_p = worldgen.ground_position(dir);
             let smooth_n = worldgen.sample_terrain_normal(dir);
 
+            vertex_dirs.push(dir);
             positions.push((world_p - center_world).as_vec3().to_array());
             normals.push(smooth_n.as_vec3().to_array());
 
@@ -548,7 +527,7 @@ pub fn build_chunk_mesh(
         }
     }
 
-    let mut indices = Vec::with_capacity(subdivisions * subdivisions * 6);
+    let mut indices = Vec::with_capacity(subdivisions * subdivisions * 6 + 4 * subdivisions * 6);
     for iy in 0..subdivisions {
         for ix in 0..subdivisions {
             let i0 = (iy * grid + ix) as u32;
@@ -556,6 +535,40 @@ pub fn build_chunk_mesh(
             let i2 = i0 + grid as u32;
             let i3 = i2 + 1;
             indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+
+    // Add 4.0m downward mesh skirts along all 4 outer chunk edges to seal LOD T-junctions.
+    let bottom_edge: Vec<usize> = (0..grid).collect();
+    let top_edge: Vec<usize> = (0..grid).map(|ix| subdivisions * grid + ix).collect();
+    let left_edge: Vec<usize> = (0..grid).map(|iy| iy * grid).collect();
+    let right_edge: Vec<usize> = (0..grid).map(|iy| iy * grid + subdivisions).collect();
+
+    for (edge, flip_winding) in [
+        (bottom_edge, true),
+        (top_edge, false),
+        (left_edge, false),
+        (right_edge, true),
+    ] {
+        let skirt_base = positions.len() as u32;
+        for &surf_idx in &edge {
+            let drop = (vertex_dirs[surf_idx] * CHUNK_SKIRT_DEPTH_M).as_vec3();
+            let p = Vec3::from_array(positions[surf_idx]) - drop;
+            positions.push(p.to_array());
+            normals.push(normals[surf_idx]);
+            uvs.push(uvs[surf_idx]);
+            colors.push(colors[surf_idx]);
+        }
+        for i in 0..subdivisions {
+            let v0 = edge[i] as u32;
+            let v1 = edge[i + 1] as u32;
+            let k0 = skirt_base + i as u32;
+            let k1 = k0 + 1;
+            if flip_winding {
+                indices.extend_from_slice(&[v0, k0, v1, v1, k0, k1]);
+            } else {
+                indices.extend_from_slice(&[v0, v1, k0, v1, k1, k0]);
+            }
         }
     }
 
@@ -819,6 +832,36 @@ mod tests {
             assert!(
                 dot > 0.999,
                 "cross-face normal crease at iy={iy}: dot={dot}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_mesh_generation_produces_4m_downward_boundary_skirts() {
+        let cfg = PlanetConfig::default();
+        let worldgen = WorldGenerator::new(cfg);
+        let cid = ChunkId {
+            face: 2,
+            ix: 7,
+            iy: 7,
+        };
+        let subdiv = 14usize;
+        let grid = subdiv + 1;
+        let (mesh, center_world) = build_chunk_mesh(cid, subdiv, &worldgen, None, 0);
+        let verts = extract_positions_and_normals(&mesh, center_world);
+
+        assert_eq!(verts.len(), grid * grid + 4 * grid);
+
+        // Verify the first skirt strip (bottom edge iy = 0) extends 4.0m toward planet center.
+        let skirt_offset = grid * grid;
+        for ix in 0..grid {
+            let (surf_p, _) = verts[ix];
+            let (skirt_p, _) = verts[skirt_offset + ix];
+            let inward_dir = -surf_p.normalize();
+            let drop = (skirt_p - surf_p).dot(inward_dir);
+            assert!(
+                (drop - CHUNK_SKIRT_DEPTH_M).abs() < 1e-2,
+                "expected 4.0m inward skirt at ix={ix}, got drop={drop}"
             );
         }
     }

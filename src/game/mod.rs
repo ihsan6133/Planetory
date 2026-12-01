@@ -7,7 +7,7 @@ pub mod state;
 pub mod ui;
 pub mod world_render;
 
-use bevy::{app::AppExit, asset::embedded_asset, prelude::*};
+use bevy::{app::AppExit, asset::embedded_asset, prelude::*, transform::TransformSystems};
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
 use entities_render::{
@@ -15,18 +15,20 @@ use entities_render::{
 };
 use materials::{AtmosphereMaterial, BeltFlowMaterial, OceanWaterMaterial, PlanetTerrainMaterial};
 use player_camera::{
-    handle_player_input_system, setup_player_and_camera, update_player_and_camera_system,
+    handle_player_input_system, setup_player_and_camera, step_player_physics_system,
+    sync_camera_zoom_and_projection_system,
 };
 use state::{
     FloatingOriginRes, HarvestOrStrikeMsg, LaunchRocketMsg, PlaceBeltMsg, PlaceBuildingMsg,
     PlayerControlState, SimWorldRes, SparsePersistenceMsg, UiOverlayState,
-    process_game_messages_system, step_simulation_system, sync_floating_origin_transforms_system,
+    process_game_messages_system, recenter_floating_origin_system, step_simulation_system,
+    sync_floating_origin_transforms_system,
 };
 use ui::draw_planetory_ui_system;
 use world_render::{setup_planet_environment, update_planet_chunks_and_shaders};
 
 /// Headless Bevy ECS plugin registering deterministic resources, messages, simulation stepping,
-/// and floating-origin transform synchronization without requiring GPU or windowing.
+/// and atomic `PostUpdate` floating-origin synchronization without requiring GPU or windowing.
 pub struct PlanetoryHeadlessPlugin;
 
 impl Plugin for PlanetoryHeadlessPlugin {
@@ -42,12 +44,16 @@ impl Plugin for PlanetoryHeadlessPlugin {
             .add_message::<SparsePersistenceMsg>()
             .add_systems(
                 Update,
+                (process_game_messages_system, step_simulation_system).chain(),
+            )
+            .add_systems(
+                PostUpdate,
                 (
-                    process_game_messages_system,
-                    step_simulation_system,
+                    recenter_floating_origin_system,
                     sync_floating_origin_transforms_system,
                 )
-                    .chain(),
+                    .chain()
+                    .before(TransformSystems::Propagate),
             );
     }
 }
@@ -71,8 +77,9 @@ fn tick_smoke_exit_system(
     }
 }
 
-/// Full client plugin pairing `PlanetoryHeadlessPlugin` with custom WGSL shaders,
-/// hierarchical `VisibilityRange` LODs, spherical player camera, and `bevy_egui` HUD.
+/// Full client plugin pairing `PlanetoryHeadlessPlugin` with strict schedule ordering:
+/// `FixedUpdate` player physics -> `PostUpdate` origin recenter & atomic transform sync ->
+/// camera/zoom sync & render updates -> `TransformSystems::Propagate`.
 pub struct PlanetoryClientPlugin;
 
 impl Plugin for PlanetoryClientPlugin {
@@ -105,18 +112,19 @@ impl Plugin for PlanetoryClientPlugin {
                     setup_player_and_camera,
                 ),
             )
+            .add_systems(FixedUpdate, step_player_physics_system)
+            .add_systems(Update, (handle_player_input_system, tick_smoke_exit_system))
             .add_systems(
-                Update,
+                PostUpdate,
                 (
-                    handle_player_input_system,
-                    update_player_and_camera_system,
+                    sync_camera_zoom_and_projection_system,
                     update_planet_chunks_and_shaders,
                     sync_world_visuals_system,
                     sync_dynamic_pools_system,
-                    tick_smoke_exit_system,
                 )
                     .chain()
-                    .after(sync_floating_origin_transforms_system),
+                    .after(sync_floating_origin_transforms_system)
+                    .before(TransformSystems::Propagate),
             )
             .add_systems(EguiPrimaryContextPass, draw_planetory_ui_system);
     }

@@ -75,8 +75,10 @@ pub struct PlayerControlState {
     pub pending_yaw_delta: f64,
     /// Vertical look pitch in radians, strictly clamped to `[-85°, +85°]`.
     pub pitch: f32,
-    /// `0.0` = true first-person at eye height `(0.0, 1.75, 0.0)`; `> 0.0` = optional zoom pullback.
+    /// Smoothed pullback zoom distance (`0.0` = true first-person eye position).
     pub zoom_distance: f32,
+    /// Target pullback zoom distance driven by mouse scroll and exponentially damped.
+    pub target_zoom_distance: f32,
     /// Whether cursor capture/lock is active when no egui menu is open.
     pub cursor_locked: bool,
     pub view_mode: CameraViewMode,
@@ -98,6 +100,7 @@ impl Default for PlayerControlState {
             pending_yaw_delta: 0.0,
             pitch: 0.0,
             zoom_distance: 0.0,
+            target_zoom_distance: 0.0,
             cursor_locked: true,
             view_mode: CameraViewMode::SurfaceOrOrbitZoom,
             build_yaw: 0.0,
@@ -166,13 +169,8 @@ pub struct WorldPos64 {
     pub rot: glam::DQuat,
 }
 
-/// Headless simulation tick system advancing factories, natives, orbital mechanics, and origin recentering.
-pub fn step_simulation_system(
-    time: Res<Time>,
-    mut sim: ResMut<SimWorldRes>,
-    mut origin: ResMut<FloatingOriginRes>,
-    control: Res<PlayerControlState>,
-) {
+/// Headless simulation tick system advancing factories, natives, and orbital mechanics.
+pub fn step_simulation_system(time: Res<Time>, mut sim: ResMut<SimWorldRes>) {
     let dt = time.delta_secs().clamp(0.0, 0.08);
     if dt <= 0.0 {
         return;
@@ -191,8 +189,15 @@ pub fn step_simulation_system(
         );
     }
     sim.last_report = report;
+}
 
-    // Recenter floating origin around tracked focus (rocket in follow mode, or player).
+/// Recenters `FloatingOriginRes` in `PostUpdate` around the active focus (`player` or tracked rocket)
+/// before any transform or camera sync runs.
+pub fn recenter_floating_origin_system(
+    sim: Res<SimWorldRes>,
+    control: Res<PlayerControlState>,
+    mut origin: ResMut<FloatingOriginRes>,
+) {
     let focus = match control.view_mode {
         CameraViewMode::FollowRocket(rid) => sim
             .world
