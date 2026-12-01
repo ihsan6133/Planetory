@@ -47,5 +47,5 @@ pub use storage::{
 pub use world::{PlanetoryWorld, PlayerSimState, WorldStepReport};
 pub use worldgen::{
     Biome, GeneratedChunk, ResourceKind, ResourceVein, SettlementBlueprint, TerrainSample,
-    TreeInstance, WorldGenerator,
+    TerrainSurfaceWeights, TreeInstance, WorldGenerator, compute_terrain_surface_weights,
 };

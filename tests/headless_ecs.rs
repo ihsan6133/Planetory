@@ -155,16 +155,17 @@ fn chunk_mesh_generation_bakes_environmental_scars_and_ray_hits_sphere() {
     let worldgen = WorldGenerator::new(cfg);
     let spawn = worldgen.find_safe_spawn_dir();
     let cid = ChunkId::from_dir(spawn, cfg.chunks_per_face);
+    let center_dir = cid.center_dir(cfg.chunks_per_face);
 
     let mut delta = ChunkDelta::empty(cid);
     delta.pollution_scar = 0.7;
     delta.foundations.push(FoundationRecord {
-        dir: spawn.to_array(),
+        dir: center_dir.to_array(),
         yaw: 0.0,
         radius: 6.0,
     });
 
-    let (mesh, center) = build_chunk_mesh(cid, 8, &worldgen, Some(&delta), 4);
+    let (mesh, center) = build_chunk_mesh(cid, 32, &worldgen, Some(&delta), 4);
     assert!(center.length() > cfg.radius * 0.9);
     assert!(mesh.attribute(Mesh::ATTRIBUTE_POSITION).is_some());
     assert!(mesh.attribute(Mesh::ATTRIBUTE_COLOR).is_some());
@@ -173,8 +174,14 @@ fn chunk_mesh_generation_bakes_environmental_scars_and_ray_hits_sphere() {
     else {
         panic!("expected Float32x2 UVs");
     };
-    // uv.x encodes scar >= 0.7, uv.y encodes night-light density > 0.
+    let bevy::mesh::VertexAttributeValues::Float32x4(colors) =
+        mesh.attribute(Mesh::ATTRIBUTE_COLOR).unwrap()
+    else {
+        panic!("expected Float32x4 colors");
+    };
+    // uv.x encodes scar >= 0.7, uv.y encodes night-light density > 0, color.r encodes concrete pad mask.
     assert!(uvs.iter().any(|uv| uv[0] >= 0.69 && uv[1] > 0.5));
+    assert!(colors.iter().any(|c| c[0] >= 0.99));
 
     let hit = intersect_ray_sphere(DVec3::new(3000.0, 0.0, 0.0), DVec3::NEG_X, cfg.radius);
     assert!(hit.is_some());

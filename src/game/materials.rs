@@ -1,8 +1,8 @@
-//! Custom Bevy 0.18 `Material` definitions binding Planetory's WGSL shaders.
+//! Custom Bevy 0.18 `Material` and `ExtendedMaterial` definitions binding Planetory's WGSL shaders.
 
 use bevy::{
     mesh::MeshVertexBufferLayoutRef,
-    pbr::{Material, MaterialPipeline, MaterialPipelineKey},
+    pbr::{ExtendedMaterial, Material, MaterialExtension, MaterialPipeline, MaterialPipelineKey},
     prelude::*,
     reflect::TypePath,
     render::render_resource::{
@@ -11,22 +11,27 @@ use bevy::{
     shader::ShaderRef,
 };
 
+/// Bevy PBR terrain material extended with UV-less triplanar projection and biome blending.
+pub type PlanetTerrainMaterial = ExtendedMaterial<StandardMaterial, TerrainExtension>;
+
 /// Uniform block for `planet_surface.wgsl`.
 #[derive(ShaderType, Clone, Copy, Debug)]
-pub struct PlanetSurfaceUniform {
+pub struct TerrainUniform {
     pub sun_dir_ambient: Vec4,
     pub planet_center_radius: Vec4,
+    /// `x` = global smog strength, `y` = night glow boost, `z` = triplanar normal strength, `w` = sea level.
     pub fx_params: Vec4,
 }
 
-/// Stylized spherical terrain material with biome shading, environmental scars, and night-side glow.
+/// PBR material extension adding spherical triplanar biome texturing, stratified cliffs,
+/// surface roughness variation, normal perturbation, and night-side smelter glow.
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-pub struct PlanetSurfaceMaterial {
-    #[uniform(0)]
-    pub params: PlanetSurfaceUniform,
+pub struct TerrainExtension {
+    #[uniform(100)]
+    pub params: TerrainUniform,
 }
 
-impl Material for PlanetSurfaceMaterial {
+impl MaterialExtension for TerrainExtension {
     fn fragment_shader() -> ShaderRef {
         "embedded://planetory/game/shaders/planet_surface.wgsl".into()
     }

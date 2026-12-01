@@ -13,7 +13,7 @@ use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 use entities_render::{
     init_visual_asset_bank, sync_dynamic_pools_system, sync_world_visuals_system,
 };
-use materials::{AtmosphereMaterial, BeltFlowMaterial, OceanWaterMaterial, PlanetSurfaceMaterial};
+use materials::{AtmosphereMaterial, BeltFlowMaterial, OceanWaterMaterial, PlanetTerrainMaterial};
 use player_camera::{
     handle_player_input_system, setup_player_and_camera, update_player_and_camera_system,
 };
@@ -91,7 +91,7 @@ impl Plugin for PlanetoryClientPlugin {
             })
             .add_plugins((
                 EguiPlugin::default(),
-                MaterialPlugin::<PlanetSurfaceMaterial>::default(),
+                MaterialPlugin::<PlanetTerrainMaterial>::default(),
                 MaterialPlugin::<AtmosphereMaterial>::default(),
                 MaterialPlugin::<OceanWaterMaterial>::default(),
                 MaterialPlugin::<BeltFlowMaterial>::default(),

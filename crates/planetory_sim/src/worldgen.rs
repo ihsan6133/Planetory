@@ -45,6 +45,58 @@ pub struct TerrainSample {
     pub biome: Biome,
 }
 
+/// Normalized triplanar terrain blend weights (`grass + rock + shore + dirt == 1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainSurfaceWeights {
+    pub grass: f32,
+    pub rock: f32,
+    pub shore: f32,
+    pub dirt: f32,
+}
+
+/// Computes normalized surface material weights from elevation, slope cosine (`dot(normal, radial_up)`),
+/// moisture, and macro soil variation noise (`0.0..=1.0`).
+#[must_use]
+pub fn compute_terrain_surface_weights(
+    elevation: f64,
+    slope_cos: f64,
+    moisture: f64,
+    soil_noise: f64,
+    sea_level: f64,
+) -> TerrainSurfaceWeights {
+    let slope_deg = slope_cos.clamp(-1.0, 1.0).acos().to_degrees();
+
+    // Stratified cliff rock dominates steep slopes (> 32 deg) and high alpine ridges.
+    let slope_rock = smoothstep(26.0, 36.0, slope_deg) as f32;
+    let alt_rock = smoothstep(46.0, 64.0, elevation) as f32;
+    let rock_mask = slope_rock.max(alt_rock).clamp(0.0, 1.0);
+
+    // Sandy/wet shoreline near sea level, allowing steep sea cliffs to expose rock.
+    let shore_band = (1.0 - smoothstep(sea_level + 0.5, sea_level + 4.5, elevation)) as f32;
+    let shore = (shore_band * (1.0 - rock_mask * 0.85)).clamp(0.0, 1.0);
+    let rock = (rock_mask * (1.0 - shore * 0.15)).clamp(0.0, 1.0);
+
+    let land_rem = (1.0 - rock - shore).max(0.0);
+    let dryness = (1.0 - moisture.clamp(0.0, 1.0)) as f32;
+    let patch = smoothstep(0.38, 0.78, soil_noise.clamp(0.0, 1.0)) as f32;
+    let dirt_fraction = (patch * 0.55 + dryness * 0.25).clamp(0.0, 0.85);
+    let dirt = land_rem * dirt_fraction;
+    let grass = (land_rem - dirt).max(0.0);
+
+    let sum = (grass + rock + shore + dirt).max(1e-6);
+    TerrainSurfaceWeights {
+        grass: grass / sum,
+        rock: rock / sum,
+        shore: shore / sum,
+        dirt: dirt / sum,
+    }
+}
+
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-9)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Procedurally generated tree instance within a chunk.
 #[derive(Clone, Copy, Debug)]
 pub struct TreeInstance {
@@ -212,6 +264,29 @@ impl WorldGenerator {
     pub fn ground_position(&self, dir: DVec3) -> DVec3 {
         let sample = self.sample_terrain(dir);
         dir.normalize_or_zero() * (self.config.radius + sample.elevation)
+    }
+
+    /// Computes a smooth outward terrain surface normal at `dir` via central spherical differences
+    /// over `sample_terrain`, eliminating chunk-boundary seams and faceted shading.
+    #[must_use]
+    pub fn sample_terrain_normal(&self, dir: DVec3) -> DVec3 {
+        let d = dir.normalize_or_zero();
+        let (east, north, _) = surface_basis(d);
+        let eps = 2.5e-4;
+        let p_ep = self.ground_position((d + east * eps).normalize());
+        let p_em = self.ground_position((d - east * eps).normalize());
+        let p_np = self.ground_position((d + north * eps).normalize());
+        let p_nm = self.ground_position((d - north * eps).normalize());
+        let te = p_ep - p_em;
+        let tn = p_np - p_nm;
+        let n = te.cross(tn).normalize_or_zero();
+        if n.length_squared() < 1e-10 {
+            d
+        } else if n.dot(d) < 0.0 {
+            -n
+        } else {
+            n
+        }
     }
 
     /// Returns 3D planetary position clamping underwater points up to sea level (walkable/water surface).
@@ -545,6 +620,47 @@ mod tests {
         assert!(
             !settlements.is_empty(),
             "expected at least one procedural native settlement"
+        );
+    }
+
+    #[test]
+    fn terrain_surface_weights_always_sum_to_one_and_steep_slopes_are_rocky() {
+        let sea = 0.0;
+        for elev in [-4.0, 0.2, 2.5, 14.0, 38.0, 68.0] {
+            for angle_deg in [0.0_f64, 15.0, 33.0, 48.0, 72.0] {
+                let slope_cos = angle_deg.to_radians().cos();
+                for moisture in [0.1, 0.5, 0.9] {
+                    for soil in [0.1, 0.5, 0.9] {
+                        let w =
+                            compute_terrain_surface_weights(elev, slope_cos, moisture, soil, sea);
+                        let sum = w.grass + w.rock + w.shore + w.dirt;
+                        assert!(
+                            (sum - 1.0).abs() < 1e-5,
+                            "weights did not sum to 1.0: {w:?} (sum={sum})"
+                        );
+                        assert!(w.grass >= 0.0 && w.rock >= 0.0 && w.shore >= 0.0 && w.dirt >= 0.0);
+                        if angle_deg > 35.0 {
+                            assert!(
+                                w.rock > 0.75,
+                                "steep slope ({angle_deg} deg) must be dominated by rock, got {w:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Flat gentle grassland assigns substantial grass weight.
+        let gentle =
+            compute_terrain_surface_weights(14.0, 5.0_f64.to_radians().cos(), 0.7, 0.3, 0.0);
+        assert!(
+            gentle.grass > 0.7,
+            "expected lush grass weight, got {gentle:?}"
+        );
+        // Low shoreline assigns substantial shore weight.
+        let shore = compute_terrain_surface_weights(0.4, 2.0_f64.to_radians().cos(), 0.5, 0.2, 0.0);
+        assert!(
+            shore.shore > 0.75,
+            "expected sandy shore weight, got {shore:?}"
         );
     }
 }
