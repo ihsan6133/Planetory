@@ -1,0 +1,182 @@
+//! Headless Bevy 0.18 ECS integration tests exercising `PlanetoryHeadlessPlugin`,
+//! message pipelines, floating-origin transform synchronization, sparse saves, and rocket launches.
+
+use std::time::Duration;
+
+use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
+use glam::DVec3;
+use planetory::PlanetoryHeadlessPlugin;
+use planetory::game::player_camera::intersect_ray_sphere;
+use planetory::game::state::{
+    FloatingOriginRes, HarvestOrStrikeMsg, LaunchRocketMsg, PlaceBeltMsg, PlaceBuildingMsg,
+    SimWorldRes, SparsePersistenceMsg, WorldPos64,
+};
+use planetory::game::world_render::build_chunk_mesh;
+use planetory_sim::{
+    BuildingKind, ChunkDelta, ChunkId, FoundationRecord, ItemKind, PlanetConfig, ResourceKind,
+    WorldGenerator, surface_basis, surface_orientation,
+};
+use tempfile::TempDir;
+
+fn build_headless_test_app() -> App {
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, TransformPlugin, PlanetoryHeadlessPlugin));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+        0.05,
+    )));
+    app
+}
+
+#[test]
+fn headless_ecs_message_pipeline_places_buildings_belts_and_syncs_floating_origin() {
+    let mut app = build_headless_test_app();
+    let dir_temp = TempDir::new().unwrap();
+
+    // Point save path to isolated temp directory and place a test WorldPos64 entity.
+    let (spawn_dir, iron_dir, target_dir) = {
+        let mut sim = app.world_mut().resource_mut::<SimWorldRes>();
+        sim.save_dir = dir_temp.path().to_path_buf();
+        let spawn = sim.world.player.dir;
+        let iron = sim
+            .world
+            .factory
+            .veins
+            .values()
+            .find(|v| v.kind == ResourceKind::IronOre)
+            .unwrap()
+            .dir;
+        let (east, _, _) = surface_basis(iron);
+        let smelter = (iron + east * (10.0 / sim.world.config.radius)).normalize();
+        (spawn, iron, smelter)
+    };
+
+    let marker_world_pos = spawn_dir * 1600.0;
+    let marker_ent = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            WorldPos64 {
+                pos: marker_world_pos,
+                rot: surface_orientation(spawn_dir, 0.0),
+            },
+        ))
+        .id();
+
+    // Step 1: Send Harvest + Place Miner + Place Smelter + Place Belt messages.
+    app.world_mut().write_message(HarvestOrStrikeMsg {
+        target_dir: iron_dir,
+    });
+    app.world_mut().write_message(PlaceBuildingMsg {
+        kind: BuildingKind::Miner,
+        target_dir: iron_dir,
+        yaw: 0.0,
+    });
+    app.world_mut().write_message(PlaceBuildingMsg {
+        kind: BuildingKind::Smelter,
+        target_dir,
+        yaw: 0.25,
+    });
+    app.world_mut().write_message(PlaceBeltMsg {
+        start_dir: iron_dir,
+        end_dir: target_dir,
+    });
+
+    app.update();
+
+    {
+        let sim = app.world().resource::<SimWorldRes>();
+        assert_eq!(sim.world.factory.buildings.len(), 2);
+        assert_eq!(sim.world.factory.belts.len(), 1);
+        assert!(sim.world.player.inventory.count_of(ItemKind::IronOre) >= 2);
+    }
+
+    // Verify floating origin re-centered onto player and synced WorldPos64 -> Transform.
+    {
+        let origin = app.world().resource::<FloatingOriginRes>();
+        let expected_local = origin.0.world_to_local(marker_world_pos);
+        let actual_tf = app.world().entity(marker_ent).get::<Transform>().unwrap();
+        assert!(actual_tf.translation.distance(expected_local) < 1e-3);
+        assert!(actual_tf.rotation.as_dquat().is_normalized());
+    }
+
+    // Step 2: Sparse save & reload via ECS messages.
+    app.world_mut()
+        .write_message(SparsePersistenceMsg { is_save: true });
+    app.update();
+    assert!(dir_temp.path().join("world_meta.plsave").exists());
+
+    app.world_mut()
+        .write_message(SparsePersistenceMsg { is_save: false });
+    app.update();
+    {
+        let sim = app.world().resource::<SimWorldRes>();
+        assert!(sim.last_status_msg.contains("Loaded"));
+    }
+}
+
+#[test]
+fn headless_ecs_rocket_launch_message_reaches_orbit() {
+    let mut app = build_headless_test_app();
+
+    let silo_id = {
+        let mut sim = app.world_mut().resource_mut::<SimWorldRes>();
+        sim.world.player.inventory.insert(ItemKind::RocketSilo, 1);
+        let s_dir = sim.world.player.dir;
+        let sid = sim
+            .world
+            .place_from_inventory(BuildingKind::RocketSilo, s_dir, 0.0, Default::default())
+            .unwrap();
+        let silo = sim.world.factory.get_building_mut(sid).unwrap();
+        silo.rocket_parts_loaded = 10;
+        silo.rocket_fuel_loaded = 20;
+        silo.satellite_loaded = true;
+        sid
+    };
+
+    app.world_mut().write_message(LaunchRocketMsg { silo_id });
+
+    for _ in 0..1600 {
+        app.update();
+        let sim = app.world().resource::<SimWorldRes>();
+        if !sim.world.orbital.satellites.is_empty() {
+            break;
+        }
+    }
+
+    let sim = app.world().resource::<SimWorldRes>();
+    assert_eq!(sim.world.orbital.satellites.len(), 1);
+    assert!(sim.world.orbital.satellites[0].elements.is_stable_orbit);
+}
+
+#[test]
+fn chunk_mesh_generation_bakes_environmental_scars_and_ray_hits_sphere() {
+    let cfg = PlanetConfig::default();
+    let worldgen = WorldGenerator::new(cfg);
+    let spawn = worldgen.find_safe_spawn_dir();
+    let cid = ChunkId::from_dir(spawn, cfg.chunks_per_face);
+
+    let mut delta = ChunkDelta::empty(cid);
+    delta.pollution_scar = 0.7;
+    delta.foundations.push(FoundationRecord {
+        dir: spawn.to_array(),
+        yaw: 0.0,
+        radius: 6.0,
+    });
+
+    let (mesh, center) = build_chunk_mesh(cid, 8, &worldgen, Some(&delta), 4);
+    assert!(center.length() > cfg.radius * 0.9);
+    assert!(mesh.attribute(Mesh::ATTRIBUTE_POSITION).is_some());
+    assert!(mesh.attribute(Mesh::ATTRIBUTE_COLOR).is_some());
+    let bevy::mesh::VertexAttributeValues::Float32x2(uvs) =
+        mesh.attribute(Mesh::ATTRIBUTE_UV_0).unwrap()
+    else {
+        panic!("expected Float32x2 UVs");
+    };
+    // uv.x encodes scar >= 0.7, uv.y encodes night-light density > 0.
+    assert!(uvs.iter().any(|uv| uv[0] >= 0.69 && uv[1] > 0.5));
+
+    let hit = intersect_ray_sphere(DVec3::new(3000.0, 0.0, 0.0), DVec3::NEG_X, cfg.radius);
+    assert!(hit.is_some());
+    assert!((hit.unwrap().length() - cfg.radius).abs() < 1e-6);
+}

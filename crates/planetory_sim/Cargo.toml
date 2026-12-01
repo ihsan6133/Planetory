@@ -1,0 +1,15 @@
+[package]
+name = "planetory_sim"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+noise.workspace = true
+rkyv.workspace = true
+zstd.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
