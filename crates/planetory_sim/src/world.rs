@@ -103,6 +103,9 @@ impl PlanetoryWorld {
             Some(ItemKind::RocketSilo),
         ];
 
+        // Orient initial solar angle so the player lands in bright morning daylight.
+        let initial_sun_angle = spawn_dir.z.atan2(spawn_dir.x) - 0.35;
+
         let mut world = Self {
             config,
             worldgen,
@@ -125,7 +128,7 @@ impl PlanetoryWorld {
             },
             sim_tick: 0,
             sim_time_s: 0.0,
-            sun_angle_rad: 0.4,
+            sun_angle_rad: initial_sun_angle,
         };
 
         // Pre-populate chunks around starter base so veins & forests are ready.

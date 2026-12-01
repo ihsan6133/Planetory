@@ -12,7 +12,7 @@ A 3D first-person spherical factory-building, logistics, and orbital-mechanics g
   - **Contiguous Factory & Global Logistics**: Arena-simulated miners, smelters, assemblers, coal/solar power grids, backpressured conveyor lanes, inserters, rail trains, oceanic cargo ships, and distance-based tick-rate scaling (`Near`/`Mid`/`Far`).
   - **Native Sensory Aggro & Raids**: Procedural settlements track industrial noise and drifting pollution, launching mixed squads armed with knives, spears, and bows defended by automated gun turrets.
   - **True `f64` Orbital Mechanics**: RK4-integrated inverse-square gravity, exponential atmospheric drag, gravity-turn rocket launches, real Keplerian telemetry, and orbital satellite networks.
-- **`src/` & `assets/shaders/`**: Bevy 0.18 client integration with custom WGSL shaders (`planet_surface.wgsl`, `atmosphere.wgsl`, `ocean_water.wgsl`, `belt_flow.wgsl`), 3-tier `VisibilityRange` LODs, night-side amber smelter lights, and dense Factorio-inspired `bevy_egui` HUD/inventory/crafting/orbital UI.
+- **`src/` & `src/game/shaders/`**: Bevy 0.18 client integration with embedded WGSL shaders (`planet_surface.wgsl`, `atmosphere.wgsl`, `ocean_water.wgsl`, `belt_flow.wgsl`), 3-tier `VisibilityRange` LODs, night-side amber smelter lights, and dense Factorio-inspired `bevy_egui` HUD/inventory/crafting/orbital UI.
 
 ## Controls
 

@@ -28,7 +28,7 @@ pub struct PlanetSurfaceMaterial {
 
 impl Material for PlanetSurfaceMaterial {
     fn fragment_shader() -> ShaderRef {
-        "shaders/planet_surface.wgsl".into()
+        "embedded://planetory/game/shaders/planet_surface.wgsl".into()
     }
 }
 
@@ -48,7 +48,7 @@ pub struct AtmosphereMaterial {
 
 impl Material for AtmosphereMaterial {
     fn fragment_shader() -> ShaderRef {
-        "shaders/atmosphere.wgsl".into()
+        "embedded://planetory/game/shaders/atmosphere.wgsl".into()
     }
 
     fn alpha_mode(&self) -> AlphaMode {
@@ -83,7 +83,7 @@ pub struct OceanWaterMaterial {
 
 impl Material for OceanWaterMaterial {
     fn fragment_shader() -> ShaderRef {
-        "shaders/ocean_water.wgsl".into()
+        "embedded://planetory/game/shaders/ocean_water.wgsl".into()
     }
 
     fn alpha_mode(&self) -> AlphaMode {
@@ -108,6 +108,6 @@ pub struct BeltFlowMaterial {
 
 impl Material for BeltFlowMaterial {
     fn fragment_shader() -> ShaderRef {
-        "shaders/belt_flow.wgsl".into()
+        "embedded://planetory/game/shaders/belt_flow.wgsl".into()
     }
 }

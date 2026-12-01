@@ -7,7 +7,7 @@ pub mod state;
 pub mod ui;
 pub mod world_render;
 
-use bevy::prelude::*;
+use bevy::{app::AppExit, asset::embedded_asset, prelude::*};
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
 use entities_render::{
@@ -52,13 +52,38 @@ impl Plugin for PlanetoryHeadlessPlugin {
     }
 }
 
+/// Optional smoke-test frame limit causing clean exit after `remaining` frames render.
+#[derive(Resource, Default)]
+pub struct SmokeExitConfig {
+    pub remaining_frames: Option<u32>,
+}
+
+fn tick_smoke_exit_system(
+    mut cfg: ResMut<SmokeExitConfig>,
+    mut exit_writer: MessageWriter<AppExit>,
+) {
+    if let Some(ref mut rem) = cfg.remaining_frames {
+        if *rem == 0 {
+            exit_writer.write(AppExit::Success);
+        } else {
+            *rem -= 1;
+        }
+    }
+}
+
 /// Full client plugin pairing `PlanetoryHeadlessPlugin` with custom WGSL shaders,
 /// hierarchical `VisibilityRange` LODs, spherical player camera, and `bevy_egui` HUD.
 pub struct PlanetoryClientPlugin;
 
 impl Plugin for PlanetoryClientPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(ClearColor(Color::srgb(0.01, 0.015, 0.03)))
+        embedded_asset!(app, "shaders/planet_surface.wgsl");
+        embedded_asset!(app, "shaders/atmosphere.wgsl");
+        embedded_asset!(app, "shaders/ocean_water.wgsl");
+        embedded_asset!(app, "shaders/belt_flow.wgsl");
+
+        app.init_resource::<SmokeExitConfig>()
+            .insert_resource(ClearColor(Color::srgb(0.01, 0.015, 0.03)))
             .insert_resource(GlobalAmbientLight {
                 color: Color::srgb(0.75, 0.85, 1.0),
                 brightness: 260.0,
@@ -88,6 +113,7 @@ impl Plugin for PlanetoryClientPlugin {
                     update_planet_chunks_and_shaders,
                     sync_world_visuals_system,
                     sync_dynamic_pools_system,
+                    tick_smoke_exit_system,
                 )
                     .chain()
                     .after(sync_floating_origin_transforms_system),

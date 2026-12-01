@@ -5,6 +5,7 @@ use bevy::{
     ecs::system::SystemParam,
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
     prelude::*,
+    render::view::NoIndirectDrawing,
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
 use glam::DVec3;
@@ -51,6 +52,8 @@ pub fn setup_player_and_camera(
 
     commands.spawn((
         Camera3d::default(),
+        // Work around wgpu-core 27 DX12 multi-draw-indirect stride assertion (32 vs 20).
+        NoIndirectDrawing,
         Projection::Perspective(PerspectiveProjection {
             far: 40_000.0,
             near: 0.15,
