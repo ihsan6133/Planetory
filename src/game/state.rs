@@ -64,13 +64,20 @@ impl Default for FloatingOriginRes {
     }
 }
 
-/// Player camera orientation, zoom altitude, and look state.
+/// Player camera orientation, spherical forward transport state, and look settings.
 #[derive(Resource)]
 pub struct PlayerControlState {
-    pub yaw: f32,
+    /// World-space tangent forward vector parallel-transported along the spherical surface.
+    pub forward: DVec3,
+    /// Previous frame's planetary up vector used for parallel transport across curved terrain & poles.
+    pub last_up: DVec3,
+    /// Accumulated horizontal mouse yaw delta (radians) to apply around `local_up`.
+    pub pending_yaw_delta: f64,
+    /// Vertical look pitch in radians, strictly clamped to `[-85°, +85°]`.
     pub pitch: f32,
-    /// `0.0` = first-person eyes; `> 0.0` = smooth tactical/orbital pullback distance.
+    /// `0.0` = true first-person at eye height `(0.0, 1.75, 0.0)`; `> 0.0` = optional zoom pullback.
     pub zoom_distance: f32,
+    /// Whether cursor capture/lock is active when no egui menu is open.
     pub cursor_locked: bool,
     pub view_mode: CameraViewMode,
     pub build_yaw: f32,
@@ -86,10 +93,12 @@ pub struct PlayerControlState {
 impl Default for PlayerControlState {
     fn default() -> Self {
         Self {
-            yaw: 0.0,
-            pitch: -0.22,
-            zoom_distance: 18.0,
-            cursor_locked: false,
+            forward: DVec3::NEG_Z,
+            last_up: DVec3::Y,
+            pending_yaw_delta: 0.0,
+            pitch: 0.0,
+            zoom_distance: 0.0,
+            cursor_locked: true,
             view_mode: CameraViewMode::SurfaceOrOrbitZoom,
             build_yaw: 0.0,
             snap: SnapConfig::default(),
