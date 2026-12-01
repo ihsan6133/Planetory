@@ -259,11 +259,19 @@ impl WorldGenerator {
         }
     }
 
+    /// Returns the exact deterministic planetary surface radius (`planet.radius + elevation`) at `unit_dir`.
+    /// Both terrain mesh vertices and player grounding use this identical function.
+    #[must_use]
+    pub fn sample_terrain_radius(&self, unit_dir: DVec3) -> f64 {
+        let sample = self.sample_terrain(unit_dir);
+        self.config.radius + sample.elevation
+    }
+
     /// Returns 3D planetary position (`DVec3`) on the solid ground surface at `dir`.
     #[must_use]
     pub fn ground_position(&self, dir: DVec3) -> DVec3 {
-        let sample = self.sample_terrain(dir);
-        dir.normalize_or_zero() * (self.config.radius + sample.elevation)
+        let d = dir.normalize_or_zero();
+        d * self.sample_terrain_radius(d)
     }
 
     /// Computes a smooth outward terrain surface normal at `dir` via central spherical differences

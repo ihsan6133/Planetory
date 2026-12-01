@@ -7,6 +7,7 @@ pub mod state;
 pub mod ui;
 pub mod world_render;
 
+use avian3d::prelude::{Gravity, PhysicsDebugPlugin, PhysicsGizmos, PhysicsPlugins};
 use bevy::{app::AppExit, asset::embedded_asset, prelude::*, transform::TransformSystems};
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
@@ -27,13 +28,26 @@ use state::{
 use ui::draw_planetory_ui_system;
 use world_render::{setup_planet_environment, update_planet_chunks_and_shaders};
 
-/// Headless Bevy ECS plugin registering deterministic resources, messages, simulation stepping,
-/// and atomic `PostUpdate` floating-origin synchronization without requiring GPU or windowing.
+/// Headless Bevy ECS plugin registering deterministic resources, messages, `avian3d` collision
+/// (with global gravity disabled in favor of radial planetary gravity), simulation stepping,
+/// and atomic `PostUpdate` floating-origin synchronization.
 pub struct PlanetoryHeadlessPlugin;
 
 impl Plugin for PlanetoryHeadlessPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SimWorldRes>()
+        if !app.is_plugin_added::<AssetPlugin>() {
+            app.add_plugins(AssetPlugin::default());
+        }
+        if !app.is_plugin_added::<bevy::scene::ScenePlugin>() {
+            app.add_plugins(bevy::scene::ScenePlugin);
+        }
+        if !app.world().contains_resource::<Assets<Mesh>>() {
+            app.init_asset::<Mesh>();
+        }
+
+        app.add_plugins(PhysicsPlugins::default())
+            .insert_resource(Gravity::ZERO)
+            .init_resource::<SimWorldRes>()
             .init_resource::<FloatingOriginRes>()
             .init_resource::<PlayerControlState>()
             .init_resource::<UiOverlayState>()
@@ -77,6 +91,11 @@ fn tick_smoke_exit_system(
     }
 }
 
+fn disable_physics_debug_by_default(mut config_store: ResMut<GizmoConfigStore>) {
+    let (gizmo_cfg, _) = config_store.config_mut::<PhysicsGizmos>();
+    gizmo_cfg.enabled = false;
+}
+
 /// Full client plugin pairing `PlanetoryHeadlessPlugin` with strict schedule ordering:
 /// `FixedUpdate` player physics -> `PostUpdate` origin recenter & atomic transform sync ->
 /// camera/zoom sync & render updates -> `TransformSystems::Propagate`.
@@ -102,6 +121,7 @@ impl Plugin for PlanetoryClientPlugin {
                 MaterialPlugin::<AtmosphereMaterial>::default(),
                 MaterialPlugin::<OceanWaterMaterial>::default(),
                 MaterialPlugin::<BeltFlowMaterial>::default(),
+                PhysicsDebugPlugin,
                 PlanetoryHeadlessPlugin,
             ))
             .add_systems(
@@ -110,6 +130,7 @@ impl Plugin for PlanetoryClientPlugin {
                     init_visual_asset_bank,
                     setup_planet_environment,
                     setup_player_and_camera,
+                    disable_physics_debug_by_default,
                 ),
             )
             .add_systems(FixedUpdate, step_player_physics_system)

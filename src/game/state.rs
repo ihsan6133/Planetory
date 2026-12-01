@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use avian3d::prelude::{Position, Rotation};
 use bevy::prelude::*;
 use glam::DVec3;
 use planetory_sim::{
@@ -126,7 +127,7 @@ pub struct UiOverlayState {
     pub egui_wants_keyboard: bool,
     pub player_move_intent: Vec3,
     pub player_sprint: bool,
-    pub player_jetpack: bool,
+    pub jump_requested: bool,
 }
 
 /// Buffered ECS message requesting resource harvest or combat strike at `target_dir`.
@@ -315,13 +316,27 @@ pub fn process_game_messages_system(
     }
 }
 
-/// Synchronizes all ECS entities carrying `WorldPos64` into floating-origin-relative `Transform`s.
+/// Synchronizes all ECS entities carrying `WorldPos64` into floating-origin-relative `Transform`s
+/// and updates `avian3d` `Position`/`Rotation` components atomically in the same frame.
 pub fn sync_floating_origin_transforms_system(
     origin: Res<FloatingOriginRes>,
-    mut query: Query<(&WorldPos64, &mut Transform)>,
+    mut query: Query<(
+        &WorldPos64,
+        &mut Transform,
+        Option<&mut Position>,
+        Option<&mut Rotation>,
+    )>,
 ) {
-    for (wp, mut tf) in &mut query {
-        tf.translation = origin.0.world_to_local(wp.pos);
-        tf.rotation = wp.rot.as_quat();
+    for (wp, mut tf, pos_opt, rot_opt) in &mut query {
+        let local_p = origin.0.world_to_local(wp.pos);
+        let local_r = wp.rot.as_quat();
+        tf.translation = local_p;
+        tf.rotation = local_r;
+        if let Some(mut p) = pos_opt {
+            p.0 = local_p;
+        }
+        if let Some(mut r) = rot_opt {
+            r.0 = local_r;
+        }
     }
 }

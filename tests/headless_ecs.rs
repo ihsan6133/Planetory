@@ -29,6 +29,8 @@ fn build_headless_test_app() -> App {
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
         0.05,
     )));
+    app.finish();
+    app.cleanup();
     app
 }
 

@@ -26,6 +26,7 @@ license.workspace = true
 planetory_sim = { path = "crates/planetory_sim" }
 bevy = "0.18"
 bevy_egui = "0.39"
+avian3d = "0.6"
 glam.workspace = true
 thiserror.workspace = true
 

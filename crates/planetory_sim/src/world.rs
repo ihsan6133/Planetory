@@ -24,6 +24,8 @@ pub struct PlayerSimState {
     pub dir: DVec3,
     pub pos: DVec3,
     pub vel: DVec3,
+    pub is_grounded: bool,
+    pub coyote_timer_s: f32,
     pub hp: f32,
     pub max_hp: f32,
     pub inventory: Inventory,
@@ -63,7 +65,7 @@ impl PlanetoryWorld {
     pub fn new(config: PlanetConfig) -> Self {
         let worldgen = WorldGenerator::new(config);
         let spawn_dir = worldgen.find_safe_spawn_dir();
-        let spawn_pos = worldgen.surface_or_sea_position(spawn_dir) + spawn_dir * 1.8;
+        let spawn_pos = spawn_dir * worldgen.sample_terrain_radius(spawn_dir);
 
         let mut factory = FactoryWorld::new();
         let starter_veins = worldgen.guarantee_starter_veins(spawn_dir);
@@ -118,6 +120,8 @@ impl PlanetoryWorld {
                 dir: spawn_dir,
                 pos: spawn_pos,
                 vel: DVec3::ZERO,
+                is_grounded: true,
+                coyote_timer_s: 0.1,
                 hp: 100.0,
                 max_hp: 100.0,
                 inventory: inv,
@@ -352,7 +356,8 @@ impl PlanetoryWorld {
         world.sim_tick = header.sim_tick;
         world.player.dir = DVec3::from_array(header.player_dir).normalize_or_zero();
         world.player.pos =
-            world.worldgen.surface_or_sea_position(world.player.dir) + world.player.dir * 1.8;
+            world.player.dir * world.worldgen.sample_terrain_radius(world.player.dir);
+        world.player.is_grounded = true;
         world.player.hp = header.player_hp;
         world.player.inventory.slots = header.player_slots;
         world.deltas = deltas;

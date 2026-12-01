@@ -2,6 +2,9 @@
 //! for roll-free mouse-look across curved hills and poles, child eye camera at `(0.0, 1.75, 0.0)`,
 //! and cursor capture management around `bevy_egui` menus.
 
+use std::time::Duration;
+
+use avian3d::prelude::*;
 use bevy::{
     ecs::system::SystemParam,
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
@@ -10,9 +13,7 @@ use bevy::{
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
 use glam::{DMat3, DQuat, DVec3};
-use planetory_sim::{
-    BuildingKind, WorldGenerator, great_circle_distance, surface_basis, surface_orientation,
-};
+use planetory_sim::{BuildingKind, WorldGenerator, surface_basis, surface_orientation};
 
 use super::state::{
     CameraViewMode, FloatingOriginRes, HarvestOrStrikeMsg, PlaceBeltMsg, PlaceBuildingMsg,
@@ -21,6 +22,24 @@ use super::state::{
 
 /// Eye height above the player entity's local origin in meters (`+Y` along planetary up).
 pub const EYE_HEIGHT_M: f32 = 1.75;
+
+/// Horizontal capsule collider radius in meters around the player.
+pub const PLAYER_COLLIDER_RADIUS_M: f32 = 0.4;
+
+/// Total vertical capsule collider height in meters (feet to crown).
+pub const PLAYER_COLLIDER_HEIGHT_M: f32 = 1.75;
+
+/// Coyote-time grace window (seconds) allowing jump shortly after stepping off ground.
+pub const PLAYER_COYOTE_TIME_S: f32 = 0.1;
+
+/// Initial upward speed along `local_up` applied on jump impulse (m/s).
+pub const PLAYER_JUMP_SPEED_MPS: f64 = 6.2;
+
+/// Maximum radial distance from `sample_terrain_radius` considered grounded when descending (m).
+pub const PLAYER_GROUND_SNAP_EPS_M: f64 = 0.05;
+
+/// Maximum climbable terrain slope angle (degrees) enforced by 4-point cliff probes.
+pub const PLAYER_MAX_CLIMB_SLOPE_DEG: f64 = 50.0;
 
 /// Strict vertical pitch limit in radians (`85°`).
 pub const MAX_PITCH_RAD: f32 = 85.0 * std::f32::consts::PI / 180.0;
@@ -143,7 +162,103 @@ pub fn clamp_camera_above_terrain(candidate_cam_world: DVec3, worldgen: &WorldGe
     }
 }
 
-/// Spawns the meshless first-person player entity and attaches `Camera3d` as a child at `(0.0, 1.75, 0.0)`.
+/// Filters tangent velocity by sampling terrain height & normal at the center and at 4
+/// orthogonal horizontal offsets (`±east * collider_radius`, `±north * collider_radius`)
+/// to prevent sideways clipping into steep cliffs and block climbing slopes steeper than
+/// `max_slope_deg`.
+#[must_use]
+pub fn filter_steep_cliff_velocity(
+    worldgen: &WorldGenerator,
+    pos: DVec3,
+    horiz_vel: DVec3,
+    collider_radius: f64,
+    max_slope_deg: f64,
+) -> DVec3 {
+    filter_steep_cliff_velocity_with(
+        pos,
+        horiz_vel,
+        collider_radius,
+        max_slope_deg,
+        |dir| worldgen.sample_terrain_radius(dir),
+        |dir| worldgen.sample_terrain_normal(dir),
+    )
+}
+
+fn filter_steep_cliff_velocity_with<R, N>(
+    pos: DVec3,
+    horiz_vel: DVec3,
+    collider_radius: f64,
+    max_slope_deg: f64,
+    sample_radius: R,
+    sample_normal: N,
+) -> DVec3
+where
+    R: Fn(DVec3) -> f64,
+    N: Fn(DVec3) -> DVec3,
+{
+    let dir = pos.normalize_or_zero();
+    if dir.length_squared() < 0.5 || horiz_vel.length_squared() < 1e-12 {
+        return DVec3::ZERO;
+    }
+
+    let max_rad = max_slope_deg.to_radians();
+    let max_cos = max_rad.cos();
+    let max_tan = max_rad.tan();
+    let probe_r = collider_radius.max(0.05);
+
+    let center_r = sample_radius(dir);
+    let player_r = pos.length();
+    let ref_r = player_r.max(center_r);
+    let mut vel = horiz_vel - dir * horiz_vel.dot(dir);
+
+    // Block direct uphill motion when already standing on terrain steeper than max_slope_deg.
+    let center_n = sample_normal(dir);
+    if player_r <= center_r + 0.15 && center_n.dot(dir) < max_cos {
+        let downhill_tan = center_n - dir * center_n.dot(dir);
+        if downhill_tan.length_squared() > 1e-10 {
+            let uphill_dir = -downhill_tan.normalize();
+            let uphill_comp = vel.dot(uphill_dir);
+            if uphill_comp > 0.0 {
+                vel -= uphill_dir * uphill_comp;
+            }
+        }
+    }
+
+    // Probe 4 horizontal points around `collider_radius` to block cliff clipping & steep climbs.
+    let slope_ref_r = if player_r > center_r + 0.08 {
+        player_r
+    } else {
+        center_r
+    };
+    let (east, north, _) = surface_basis(dir);
+    for offset in [
+        east * probe_r,
+        -east * probe_r,
+        north * probe_r,
+        -north * probe_r,
+    ] {
+        let offset_dir = offset.normalize();
+        let toward_probe = vel.dot(offset_dir);
+        if toward_probe <= 0.0 {
+            continue;
+        }
+        let sample_dir = (dir * ref_r + offset).normalize();
+        let probe_height = sample_radius(sample_dir);
+        let cliff_rise_tan = (probe_height - player_r) / probe_r;
+        let slope_rise_tan = (probe_height - slope_ref_r) / probe_r;
+        let probe_n = sample_normal(sample_dir);
+        let probe_steep_uphill = probe_height > slope_ref_r && probe_n.dot(sample_dir) < max_cos;
+
+        if cliff_rise_tan > max_tan || slope_rise_tan > max_tan || probe_steep_uphill {
+            vel -= offset_dir * toward_probe;
+        }
+    }
+
+    vel
+}
+
+/// Spawns the meshless first-person player entity with kinematic `avian3d` capsule collider
+/// and attaches `Camera3d` as a child at `(0.0, 1.75, 0.0)`.
 pub fn setup_player_and_camera(
     mut commands: Commands,
     sim: Res<SimWorldRes>,
@@ -158,15 +273,27 @@ pub fn setup_player_and_camera(
     control.pending_yaw_delta = 0.0;
 
     let rot = orientation_from_up_forward(local_up, initial_forward);
+    let local_pos = origin.0.world_to_local(sim.world.player.pos);
+    let local_rot = rot.as_quat();
+    let segment_len = PLAYER_COLLIDER_HEIGHT_M - 2.0 * PLAYER_COLLIDER_RADIUS_M;
 
     commands
         .spawn((
-            Transform::from_rotation(rot.as_quat()),
+            Transform::from_translation(local_pos).with_rotation(local_rot),
             Visibility::default(),
             WorldPos64 {
                 pos: sim.world.player.pos,
                 rot,
             },
+            RigidBody::Kinematic,
+            CustomPositionIntegration,
+            Position(local_pos),
+            Rotation(local_rot),
+            Collider::compound(vec![(
+                Vec3::new(0.0, PLAYER_COLLIDER_HEIGHT_M * 0.5, 0.0),
+                Quat::IDENTITY,
+                Collider::capsule(PLAYER_COLLIDER_RADIUS_M, segment_len),
+            )]),
             PlayerEntity,
         ))
         .with_children(|parent| {
@@ -185,7 +312,7 @@ pub fn setup_player_and_camera(
         });
 }
 
-/// Grouped raw keyboard and mouse input resources plus floating origin.
+/// Grouped raw keyboard and mouse input resources plus floating origin and optional physics gizmos.
 #[derive(SystemParam)]
 pub struct InputDevices<'w> {
     pub keys: Res<'w, ButtonInput<KeyCode>>,
@@ -193,6 +320,7 @@ pub struct InputDevices<'w> {
     pub mouse_motion: Res<'w, AccumulatedMouseMotion>,
     pub mouse_scroll: Res<'w, AccumulatedMouseScroll>,
     pub origin: Res<'w, FloatingOriginRes>,
+    pub gizmos: Option<ResMut<'w, GizmoConfigStore>>,
 }
 
 /// Grouped buffered gameplay action message writers.
@@ -207,7 +335,7 @@ pub struct ActionWriters<'w> {
 /// Reads keyboard/mouse input, handles tool selection, cursor capture around menus,
 /// spherical mouse-look deltas, and cursor raycast interactions.
 pub fn handle_player_input_system(
-    input: InputDevices,
+    mut input: InputDevices,
     mut sim: ResMut<SimWorldRes>,
     mut control: ResMut<PlayerControlState>,
     mut ui: ResMut<UiOverlayState>,
@@ -225,7 +353,7 @@ pub fn handle_player_input_system(
     let belt_writer = &mut writers.belt;
     let save_writer = &mut writers.save;
 
-    // Toggle UI windows cleanly.
+    // Toggle UI & physics debug collider overlay cleanly.
     if keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::KeyI) {
         ui.show_inventory = !ui.show_inventory;
     }
@@ -234,6 +362,16 @@ pub fn handle_player_input_system(
     }
     if keys.just_pressed(KeyCode::F1) {
         ui.show_controls_help = !ui.show_controls_help;
+    }
+    if keys.just_pressed(KeyCode::F3)
+        && let Some(ref mut store) = input.gizmos
+    {
+        let (gizmo_cfg, _) = store.config_mut::<PhysicsGizmos>();
+        gizmo_cfg.enabled = !gizmo_cfg.enabled;
+        sim.last_status_msg = format!(
+            "Physics collider debug view: {}",
+            if gizmo_cfg.enabled { "ON" } else { "OFF" }
+        );
     }
     if keys.just_pressed(KeyCode::KeyM) {
         control.cursor_locked = !control.cursor_locked;
@@ -330,28 +468,7 @@ pub fn handle_player_input_system(
     }
 
     // Movement intent relative to player's parallel-transported tangent frame.
-    if !ui.egui_wants_keyboard {
-        let mut fwd = 0.0_f32;
-        let mut right = 0.0_f32;
-        if keys.pressed(KeyCode::KeyW) {
-            fwd += 1.0;
-        }
-        if keys.pressed(KeyCode::KeyS) {
-            fwd -= 1.0;
-        }
-        if keys.pressed(KeyCode::KeyD) {
-            right += 1.0;
-        }
-        if keys.pressed(KeyCode::KeyA) {
-            right -= 1.0;
-        }
-        ui.player_move_intent = Vec3::new(right, 0.0, fwd);
-        ui.player_sprint = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-        ui.player_jetpack = keys.pressed(KeyCode::Space);
-    } else {
-        ui.player_move_intent = Vec3::ZERO;
-        ui.player_jetpack = false;
-    }
+    apply_movement_and_jump_input(keys, &mut ui);
 
     // Raycast from center crosshair (when captured) or cursor onto planet sphere.
     control.aim_dir = None;
@@ -403,6 +520,33 @@ pub fn handle_player_input_system(
             place_writer,
             belt_writer,
         );
+    }
+}
+
+fn apply_movement_and_jump_input(keys: &ButtonInput<KeyCode>, ui: &mut UiOverlayState) {
+    if !ui.egui_wants_keyboard {
+        let mut fwd = 0.0_f32;
+        let mut right = 0.0_f32;
+        if keys.pressed(KeyCode::KeyW) {
+            fwd += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyS) {
+            fwd -= 1.0;
+        }
+        if keys.pressed(KeyCode::KeyD) {
+            right += 1.0;
+        }
+        if keys.pressed(KeyCode::KeyA) {
+            right -= 1.0;
+        }
+        ui.player_move_intent = Vec3::new(right, 0.0, fwd);
+        ui.player_sprint = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        if keys.just_pressed(KeyCode::Space) {
+            ui.jump_requested = true;
+        }
+    } else {
+        ui.player_move_intent = Vec3::ZERO;
+        ui.jump_requested = false;
     }
 }
 
@@ -536,76 +680,166 @@ fn dispatch_primary_click(
     }
 }
 
-/// Fixed-timestep (`FixedUpdate`) player locomotion, spherical gravity/jetpack physics,
-/// and parallel-transport orientation update on `PlayerEntity`'s `WorldPos64`.
+/// Query alias for player physics state mutated around `MoveAndSlide` inside a `ParamSet`.
+type PlayerPhysicsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Collider,
+        &'static mut WorldPos64,
+        &'static mut Position,
+        &'static mut Rotation,
+    ),
+    With<PlayerEntity>,
+>;
+
+/// Fixed-timestep (`FixedUpdate`) player locomotion: discrete jump with coyote time, radial
+/// planetary gravity (`-g * local_up`), 4-point cliff/slope blocking (`50°`), `avian3d`
+/// `MoveAndSlide` against static terrain/prop/building colliders, and parallel-transport orientation.
 pub fn step_player_physics_system(
     time: Res<Time<Fixed>>,
     mut sim: ResMut<SimWorldRes>,
+    origin: Res<FloatingOriginRes>,
     mut control: ResMut<PlayerControlState>,
-    ui: Res<UiOverlayState>,
-    mut q_player: Query<&mut WorldPos64, With<PlayerEntity>>,
+    mut ui: ResMut<UiOverlayState>,
+    mut physics_params: ParamSet<(PlayerPhysicsQuery, MoveAndSlide)>,
 ) {
     let dt = f64::from(time.delta_secs().clamp(0.0, 0.05));
-    let planet = sim.world.config;
+    if dt <= 0.0 {
+        return;
+    }
+    let (player_ent, player_collider, start_rot) = {
+        let mut q_player = physics_params.p0();
+        let Ok((ent, collider, wp, _, _)) = q_player.single_mut() else {
+            return;
+        };
+        (ent, collider.clone(), wp.rot)
+    };
 
-    // 1. Move along the player's current tangent frame.
+    let planet = sim.world.config;
     let curr_up = sim.world.player.pos.normalize_or_zero();
     let curr_fwd = parallel_transport_forward(control.forward, control.last_up, curr_up, 0.0);
     let curr_right = curr_fwd.cross(curr_up).normalize_or_zero();
 
-    let speed = if ui.player_sprint { 32.0 } else { 15.0 };
-    let move_vec = curr_right * f64::from(ui.player_move_intent.x)
-        + curr_fwd * f64::from(ui.player_move_intent.z);
-    if move_vec.length_squared() > 1e-4 {
-        let next_pos = sim.world.player.pos + move_vec.normalize() * speed * dt;
-        sim.world.player.dir = next_pos.normalize_or_zero();
+    // Update coyote grace timer: full window while grounded, counts down while airborne.
+    if sim.world.player.is_grounded {
+        sim.world.player.coyote_timer_s = PLAYER_COYOTE_TIME_S;
+    } else {
+        sim.world.player.coyote_timer_s = (sim.world.player.coyote_timer_s - dt as f32).max(0.0);
     }
 
-    // 2. Jetpack vertical hover & gravity return to ground surface (feet at ground_r, eyes +1.75m).
-    let ground_pos = sim
-        .world
-        .worldgen
-        .surface_or_sea_position(sim.world.player.dir);
-    let ground_r = ground_pos.length();
-    let current_r = sim.world.player.pos.length().max(ground_r);
-    let mut alt_above_ground = current_r - ground_r;
-
-    let player_up = sim.world.player.dir;
-    if ui.player_jetpack && sim.world.player.jetpack_fuel > 0.0 {
-        sim.world.player.vel += player_up * (26.0 * dt);
-        sim.world.player.jetpack_fuel =
-            (sim.world.player.jetpack_fuel - (18.0 * dt) as f32).max(0.0);
-    } else {
-        sim.world.player.vel -= player_up * (planet.surface_gravity * 1.6 * dt);
-        if alt_above_ground < 0.4 {
-            sim.world.player.jetpack_fuel =
-                (sim.world.player.jetpack_fuel + (28.0 * dt) as f32).min(100.0);
+    // Consume discrete jump input ONLY on `just_pressed(Space)` when grounded or within coyote window.
+    let mut radial_vel = sim.world.player.vel.dot(curr_up);
+    if ui.jump_requested {
+        ui.jump_requested = false;
+        if sim.world.player.is_grounded || sim.world.player.coyote_timer_s > 0.0 {
+            radial_vel = PLAYER_JUMP_SPEED_MPS;
+            sim.world.player.is_grounded = false;
+            sim.world.player.coyote_timer_s = 0.0;
         }
     }
 
-    let radial_v = sim.world.player.vel.dot(sim.world.player.dir);
-    alt_above_ground += radial_v * dt;
-    if alt_above_ground <= 0.0 {
-        alt_above_ground = 0.0;
-        sim.world.player.vel = DVec3::ZERO;
-    }
-    sim.world.player.pos = sim.world.player.dir * (ground_r + alt_above_ground);
+    // Apply radial planetary gravity (`-9.81 * local_up`) every FixedUpdate tick.
+    radial_vel -= planet.surface_gravity * dt;
 
-    // 3. Parallel-transport forward against `local_up = player_world_pos.normalize()` and apply yaw.
-    let local_up = sim.world.player.pos.normalize_or_zero();
+    // Horizontal tangent velocity filtered across 4 collider-radius probes against >50 deg slopes/cliffs.
+    let speed = if ui.player_sprint { 32.0 } else { 15.0 };
+    let move_vec = curr_right * f64::from(ui.player_move_intent.x)
+        + curr_fwd * f64::from(ui.player_move_intent.z);
+    let raw_horiz_vel = if move_vec.length_squared() > 1e-4 {
+        move_vec.normalize() * speed
+    } else {
+        DVec3::ZERO
+    };
+    let filtered_horiz = filter_steep_cliff_velocity(
+        &sim.world.worldgen,
+        sim.world.player.pos,
+        raw_horiz_vel,
+        f64::from(PLAYER_COLLIDER_RADIUS_M),
+        PLAYER_MAX_CLIMB_SLOPE_DEG,
+    );
+
+    // Run Avian MoveAndSlide in floating-origin space against active terrain/building/tree/ore/boulder colliders.
+    let sweep_vel = (filtered_horiz + curr_up * radial_vel).as_vec3();
+    let start_local_pos = origin.0.world_to_local(sim.world.player.pos);
+    let start_local_rot = start_rot.as_quat();
+    let curr_up_f32 = curr_up.as_vec3();
+    let filter = SpatialQueryFilter::from_excluded_entities([player_ent]);
+    let mut hit_static_floor = false;
+    let slide_out = physics_params.p1().move_and_slide(
+        &player_collider,
+        start_local_pos,
+        start_local_rot,
+        sweep_vel,
+        Duration::from_secs_f64(dt),
+        &MoveAndSlideConfig::default(),
+        &filter,
+        |hit| {
+            if hit.normal.dot(curr_up_f32) > 0.65 {
+                hit_static_floor = true;
+            }
+            MoveAndSlideHitResponse::Accept
+        },
+    );
+
+    // Reconcile resolved local position back to double-precision spherical coordinates + unified terrain height.
+    let mut next_world_pos = origin.0.local_to_world(slide_out.position);
+    let mut next_dir = next_world_pos.normalize_or_zero();
+    if next_dir.length_squared() < 0.5 {
+        next_dir = curr_up;
+        next_world_pos = sim.world.player.pos;
+    }
+
+    let terrain_r = sim.world.worldgen.sample_terrain_radius(next_dir);
+    let mut resolved_r = next_world_pos.length();
+    if resolved_r < terrain_r {
+        resolved_r = terrain_r;
+        next_world_pos = next_dir * resolved_r;
+    }
+
+    let next_up = next_dir;
+    let projected_radial = f64::from(slide_out.projected_velocity.dot(next_up.as_vec3()));
+    if (radial_vel > 0.0 && projected_radial < radial_vel * 0.5)
+        || (radial_vel < 0.0 && (resolved_r <= terrain_r + 1e-6 || hit_static_floor))
+    {
+        radial_vel = projected_radial;
+    }
+
+    let feet_dist_m = resolved_r - terrain_r;
+    let landed_on_terrain = radial_vel <= 0.0 && feet_dist_m <= PLAYER_GROUND_SNAP_EPS_M;
+    let landed_on_structure = hit_static_floor && projected_radial <= 0.0 && radial_vel <= 0.0;
+    let is_grounded = landed_on_terrain || landed_on_structure;
+
+    if is_grounded && radial_vel < 0.0 {
+        radial_vel = 0.0;
+    }
+    if landed_on_terrain && !hit_static_floor {
+        next_world_pos = next_dir * terrain_r;
+    }
+
+    let final_horiz = slide_out.projected_velocity.as_dvec3()
+        - next_up * slide_out.projected_velocity.as_dvec3().dot(next_up);
+    sim.world.player.pos = next_world_pos;
+    sim.world.player.dir = next_dir;
+    sim.world.player.vel = final_horiz + next_up * radial_vel;
+    sim.world.player.is_grounded = is_grounded;
+
+    // Parallel-transport forward against `local_up = player_world_pos.normalize()` and apply yaw.
     let yaw_delta = control.pending_yaw_delta;
     control.pending_yaw_delta = 0.0;
     control.forward =
-        parallel_transport_forward(control.forward, control.last_up, local_up, yaw_delta);
-    control.last_up = local_up;
+        parallel_transport_forward(control.forward, control.last_up, next_up, yaw_delta);
+    control.last_up = next_up;
 
-    let player_rot = orientation_from_up_forward(local_up, control.forward);
-    if let Ok(mut player_wp) = q_player.single_mut() {
+    let player_rot = orientation_from_up_forward(next_up, control.forward);
+    let mut q_player = physics_params.p0();
+    if let Ok((_, _, mut player_wp, mut phys_pos, mut phys_rot)) = q_player.single_mut() {
         player_wp.pos = sim.world.player.pos;
         player_wp.rot = player_rot;
+        phys_pos.0 = origin.0.world_to_local(sim.world.player.pos);
+        phys_rot.0 = player_rot.as_quat();
     }
-
-    let _ = great_circle_distance;
 }
 
 /// Query alias for the child camera's local transform and perspective projection.
@@ -838,5 +1072,239 @@ mod tests {
         // Verify near-plane stays >= 0.15 on surface and scales smoothly with altitude.
         assert!(compute_camera_near_plane(0.0) >= 0.15);
         assert!(compute_camera_near_plane(2500.0) > compute_camera_near_plane(10.0));
+    }
+
+    fn build_physics_test_app() -> App {
+        use crate::game::PlanetoryHeadlessPlugin;
+        use bevy::time::TimeUpdateStrategy;
+
+        let mut app = App::new();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+            1.0 / 60.0,
+        )))
+        .add_plugins((MinimalPlugins, TransformPlugin, PlanetoryHeadlessPlugin))
+        .add_systems(Startup, setup_player_and_camera)
+        .add_systems(FixedUpdate, step_player_physics_system);
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    #[test]
+    fn holding_space_continuously_for_20_ticks_triggers_single_jump() {
+        let mut app = build_physics_test_app();
+        app.update(); // Startup & settle initial frame.
+
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::Space);
+
+        // Hold Space continuously for 20 fixed ticks (`pressed` is true on every tick;
+        // `just_pressed` is true only on tick 0).
+        let mut max_alt = 0.0_f64;
+        for tick in 0..20 {
+            if tick > 0 {
+                keys.clear_just_pressed(KeyCode::Space);
+            }
+            assert!(keys.pressed(KeyCode::Space));
+            {
+                let mut ui = app.world_mut().resource_mut::<UiOverlayState>();
+                apply_movement_and_jump_input(&keys, &mut ui);
+            }
+            app.update();
+
+            let sim = app.world().resource::<SimWorldRes>();
+            let terrain_r = sim
+                .world
+                .worldgen
+                .sample_terrain_radius(sim.world.player.dir);
+            let alt = sim.world.player.pos.length() - terrain_r;
+            max_alt = max_alt.max(alt);
+
+            if tick == 0 {
+                assert!(
+                    !sim.world.player.is_grounded,
+                    "is_grounded must immediately become false on jump"
+                );
+            }
+        }
+
+        // Single jump with v0=6.2 m/s, g=9.81 m/s^2 peaks around ~1.96m (bounded well below 3m).
+        assert!(
+            max_alt > 0.5 && max_alt < 2.2,
+            "single jump height must be bounded ballistic arc, got max_alt={max_alt}"
+        );
+
+        // Even if jump_requested is somehow re-asserted mid-air while climbing, no infinite flight occurs.
+        {
+            let mut ui = app.world_mut().resource_mut::<UiOverlayState>();
+            ui.jump_requested = true;
+        }
+        app.update();
+        let sim = app.world().resource::<SimWorldRes>();
+        let terrain_r = sim
+            .world
+            .worldgen
+            .sample_terrain_radius(sim.world.player.dir);
+        let alt_after = sim.world.player.pos.length() - terrain_r;
+        assert!(
+            alt_after < 2.2,
+            "airborne jump request must not produce upward flight, got {alt_after}"
+        );
+    }
+
+    #[test]
+    fn player_above_terrain_falls_under_radial_gravity_and_settles_grounded() {
+        let mut app = build_physics_test_app();
+        app.update();
+
+        // Place player 15m above terrain in freefall.
+        {
+            let mut sim = app.world_mut().resource_mut::<SimWorldRes>();
+            let dir = sim.world.player.dir;
+            let terrain_r = sim.world.worldgen.sample_terrain_radius(dir);
+            sim.world.player.pos = dir * (terrain_r + 15.0);
+            sim.world.player.vel = DVec3::ZERO;
+            sim.world.player.is_grounded = false;
+            sim.world.player.coyote_timer_s = 0.0;
+        }
+
+        // Simulate 160 ticks (~2.67s at 60 Hz; freefall from 15m under 9.81 m/s^2 takes ~1.75s).
+        for _ in 0..160 {
+            app.update();
+        }
+
+        let sim = app.world().resource::<SimWorldRes>();
+        let terrain_r = sim
+            .world
+            .worldgen
+            .sample_terrain_radius(sim.world.player.dir);
+        let final_alt = (sim.world.player.pos.length() - terrain_r).abs();
+        assert!(
+            sim.world.player.is_grounded,
+            "player must settle grounded after landing; alt={final_alt}"
+        );
+        assert!(
+            final_alt <= PLAYER_GROUND_SNAP_EPS_M,
+            "player feet must rest at terrain_radius, off by {final_alt}"
+        );
+    }
+
+    #[test]
+    fn walking_horizontally_into_static_building_collider_stops_penetration() {
+        let mut app = build_physics_test_app();
+        app.update(); // Startup + initial FixedPostUpdate so Avian spatial index initializes.
+
+        // Spawn a 4x4x4m static building collider 3.0m directly ahead along player's forward vector.
+        let (wall_world_pos, wall_local_pos, wall_rot, player_start_pos, fwd_dir) = {
+            let sim = app.world().resource::<SimWorldRes>();
+            let origin = app.world().resource::<FloatingOriginRes>();
+            let control = app.world().resource::<PlayerControlState>();
+            let player_pos = sim.world.player.pos;
+            let up = player_pos.normalize();
+            let fwd = control.forward.normalize();
+            let wall_world = player_pos + fwd * 3.0 + up * 2.0;
+            let wall_local = origin.0.world_to_local(wall_world);
+            let rot = orientation_from_up_forward(up, fwd).as_quat();
+            (wall_world, wall_local, rot, player_pos, fwd)
+        };
+
+        app.world_mut().spawn((
+            Transform::from_translation(wall_local_pos).with_rotation(wall_rot),
+            WorldPos64 {
+                pos: wall_world_pos,
+                rot: DQuat::IDENTITY,
+            },
+            RigidBody::Static,
+            Collider::cuboid(4.0, 4.0, 4.0),
+            Position(wall_local_pos),
+            Rotation(wall_rot),
+        ));
+
+        // Let Avian index the new static collider in FixedPostUpdate before walking forward.
+        app.update();
+
+        // Walk continuously toward the static building for 45 ticks (would travel ~11.25m unobstructed).
+        {
+            let mut ui = app.world_mut().resource_mut::<UiOverlayState>();
+            ui.player_move_intent = Vec3::new(0.0, 0.0, 1.0);
+        }
+        for _ in 0..45 {
+            app.update();
+        }
+
+        let sim = app.world().resource::<SimWorldRes>();
+        let traveled_along_fwd = (sim.world.player.pos - player_start_pos).dot(fwd_dir);
+        // Wall front face is at 3.0 - 2.0 = 1.0m, capsule radius = 0.4m => max forward travel ~0.6m.
+        assert!(
+            traveled_along_fwd < 0.85,
+            "player penetrated static building collider! traveled={traveled_along_fwd}"
+        );
+    }
+
+    #[test]
+    fn steep_slope_and_four_point_cliff_filter_blocks_over_50_degrees() {
+        let up = DVec3::Y;
+        let r_base = 1500.0;
+        let pos = up * r_base;
+        let (east, north, _) = surface_basis(up);
+
+        // Synthetic terrain with flat west/north/south and a 65-degree cliff wall to the east.
+        let cliff_angle_tan = 65.0_f64.to_radians().tan();
+        let sample_radius = |dir: DVec3| -> f64 {
+            let e_dist = dir.dot(east) * r_base;
+            if e_dist > 0.1 {
+                r_base + (e_dist - 0.1) * cliff_angle_tan
+            } else {
+                r_base
+            }
+        };
+        let sample_normal = |dir: DVec3| -> DVec3 {
+            let e_dist = dir.dot(east) * r_base;
+            if e_dist > 0.1 {
+                (up - east * cliff_angle_tan).normalize()
+            } else {
+                up
+            }
+        };
+
+        // Walking straight east into 65-deg cliff is blocked while north sliding remains free.
+        let filtered_east = filter_steep_cliff_velocity_with(
+            pos,
+            east * 10.0,
+            0.4,
+            50.0,
+            sample_radius,
+            sample_normal,
+        );
+        assert!(
+            filtered_east.length() < 1e-6,
+            "expected >50 deg cliff to block uphill velocity, got {filtered_east:?}"
+        );
+
+        let filtered_diag = filter_steep_cliff_velocity_with(
+            pos,
+            (east + north).normalize() * 10.0,
+            0.4,
+            50.0,
+            sample_radius,
+            sample_normal,
+        );
+        assert!(filtered_diag.dot(east).abs() < 1e-6);
+        assert!(filtered_diag.dot(north) > 5.0);
+
+        // A gentle 35-degree hill remains climbable.
+        let gentle_tan = 35.0_f64.to_radians().tan();
+        let filtered_gentle = filter_steep_cliff_velocity_with(
+            pos,
+            east * 10.0,
+            0.4,
+            50.0,
+            |dir| r_base + (dir.dot(east) * r_base).max(0.0) * gentle_tan,
+            |_| (up - east * gentle_tan).normalize(),
+        );
+        assert!(
+            filtered_gentle.dot(east) > 9.9,
+            "expected 35 deg slope to stay climbable, got {filtered_gentle:?}"
+        );
     }
 }

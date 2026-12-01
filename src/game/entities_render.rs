@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use avian3d::prelude::{Collider, Position, RigidBody, Rotation};
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::VisibilityRange,
@@ -270,6 +271,7 @@ pub fn sync_world_visuals_system(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     sim: Res<SimWorldRes>,
+    origin: Res<FloatingOriginRes>,
     bank: Res<VisualAssetBank>,
     mut registry: ResMut<SyncedVisualRegistry>,
     mut q_led_mat: Query<&mut MeshMaterial3d<StandardMaterial>>,
@@ -303,7 +305,7 @@ pub fn sync_world_visuals_system(
         let rot = surface_orientation(b.dir, f64::from(b.yaw));
         let led_mat = status_led_material(b.status, &bank);
         let (root, led_entity) =
-            spawn_building_hierarchy(&mut commands, b.kind, b.pos, rot, led_mat, &bank);
+            spawn_building_hierarchy(&mut commands, b.kind, b.pos, rot, led_mat, &bank, &origin);
         registry.buildings.insert(
             b.id,
             BuildingVisualEntry {
@@ -366,32 +368,59 @@ pub fn sync_world_visuals_system(
         }
     }
 
-    // 4. Resource Veins within 520m of player.
+    // 4. Resource Veins within 520m of player (with solid central ore node outcrop collider).
     for vein in world.factory.veins.values() {
         if registry.veins_spawned.contains(&vein.id) {
             continue;
         }
         if great_circle_distance(vein.dir, world.player.dir, world.config.radius) <= 520.0 {
             let rot = surface_orientation(vein.dir, (vein.id as f64) * 0.7);
+            let vein_world_pos = vein.world_pos + vein.dir * 0.15;
+            let local_pos = origin.0.world_to_local(vein_world_pos);
+            let local_rot = rot.as_quat();
             let mat = bank
                 .vein_mats
                 .get(&vein.kind)
                 .cloned()
                 .unwrap_or_else(|| bank.steel_mat.clone());
-            commands.spawn((
-                Mesh3d(bank.unit_cyl.clone()),
-                MeshMaterial3d(mat),
-                Transform::from_scale(Vec3::new(vein.radius * 1.4, 0.45, vein.radius * 1.4)),
-                WorldPos64 {
-                    pos: vein.world_pos + vein.dir * 0.15,
-                    rot,
-                },
-                VisibilityRange {
-                    start_margin: 0.0..0.0,
-                    end_margin: 420.0..500.0,
-                    use_aabb: false,
-                },
-            ));
+            commands
+                .spawn((
+                    Transform::from_translation(local_pos).with_rotation(local_rot),
+                    Visibility::default(),
+                    WorldPos64 {
+                        pos: vein_world_pos,
+                        rot,
+                    },
+                    RigidBody::Static,
+                    Collider::compound(vec![(
+                        Vec3::new(0.0, 0.7, 0.0),
+                        Quat::IDENTITY,
+                        Collider::cylinder(0.95, 1.4),
+                    )]),
+                    Position(local_pos),
+                    Rotation(local_rot),
+                    VisibilityRange {
+                        start_margin: 0.0..0.0,
+                        end_margin: 420.0..500.0,
+                        use_aabb: false,
+                    },
+                ))
+                .with_children(|parent| {
+                    parent.spawn((
+                        Mesh3d(bank.unit_cyl.clone()),
+                        MeshMaterial3d(mat.clone()),
+                        Transform::from_scale(Vec3::new(
+                            vein.radius * 1.4,
+                            0.45,
+                            vein.radius * 1.4,
+                        )),
+                    ));
+                    parent.spawn((
+                        Mesh3d(bank.unit_cyl.clone()),
+                        MeshMaterial3d(mat),
+                        Transform::from_xyz(0.0, 0.7, 0.0).with_scale(Vec3::new(1.9, 1.4, 1.9)),
+                    ));
+                });
             registry.veins_spawned.insert(vein.id);
         }
     }
@@ -440,14 +469,25 @@ pub fn sync_world_visuals_system(
             let mut spawned = Vec::with_capacity(active_trees.len());
             for tree in active_trees {
                 let rot = surface_orientation(tree.dir, f64::from(tree.index) * 1.1);
+                let local_pos = origin.0.world_to_local(tree.world_pos);
+                let local_rot = rot.as_quat();
+                let trunk_h = tree.height * 0.5;
                 let root = commands
                     .spawn((
-                        Transform::default(),
+                        Transform::from_translation(local_pos).with_rotation(local_rot),
                         Visibility::default(),
                         WorldPos64 {
                             pos: tree.world_pos,
                             rot,
                         },
+                        RigidBody::Static,
+                        Collider::compound(vec![(
+                            Vec3::new(0.0, trunk_h * 0.5, 0.0),
+                            Quat::IDENTITY,
+                            Collider::cylinder(0.32, trunk_h),
+                        )]),
+                        Position(local_pos),
+                        Rotation(local_rot),
                         VisibilityRange {
                             start_margin: 0.0..0.0,
                             end_margin: 340.0..410.0,
@@ -458,8 +498,8 @@ pub fn sync_world_visuals_system(
                         parent.spawn((
                             Mesh3d(bank.unit_cyl.clone()),
                             MeshMaterial3d(bank.wood_trunk_mat.clone()),
-                            Transform::from_xyz(0.0, tree.height * 0.25, 0.0)
-                                .with_scale(Vec3::new(0.45, tree.height * 0.5, 0.45)),
+                            Transform::from_xyz(0.0, trunk_h * 0.5, 0.0)
+                                .with_scale(Vec3::new(0.45, trunk_h, 0.45)),
                         ));
                         parent.spawn((
                             Mesh3d(bank.unit_cone.clone()),
@@ -499,14 +539,24 @@ pub fn sync_world_visuals_system(
         for (idx, &h_pos) in s.blueprint.house_positions.iter().enumerate() {
             let h_dir = h_pos.normalize_or_zero();
             let h_rot = surface_orientation(h_dir, idx as f64 * 0.9);
+            let local_pos = origin.0.world_to_local(h_pos);
+            let local_rot = h_rot.as_quat();
             commands
                 .spawn((
-                    Transform::default(),
+                    Transform::from_translation(local_pos).with_rotation(local_rot),
                     Visibility::default(),
                     WorldPos64 {
                         pos: h_pos,
                         rot: h_rot,
                     },
+                    RigidBody::Static,
+                    Collider::compound(vec![(
+                        Vec3::new(0.0, 1.3, 0.0),
+                        Quat::IDENTITY,
+                        Collider::cuboid(3.2, 2.6, 3.2),
+                    )]),
+                    Position(local_pos),
+                    Rotation(local_rot),
                     VisibilityRange {
                         start_margin: 0.0..0.0,
                         end_margin: 550.0..650.0,
@@ -896,7 +946,8 @@ fn status_led_material(status: MachineStatus, bank: &VisualAssetBank) -> Handle<
     }
 }
 
-/// Spawns a building entity with 3 hierarchical `VisibilityRange` LOD levels and a status LED beacon.
+/// Spawns a building entity with 3 hierarchical `VisibilityRange` LOD levels, static physics collider,
+/// and a status LED beacon.
 fn spawn_building_hierarchy(
     commands: &mut Commands,
     kind: BuildingKind,
@@ -904,6 +955,7 @@ fn spawn_building_hierarchy(
     rot: DQuat,
     led_mat: Handle<StandardMaterial>,
     bank: &VisualAssetBank,
+    origin: &FloatingOriginRes,
 ) -> (Entity, Entity) {
     let mut led_entity = Entity::PLACEHOLDER;
 
@@ -924,11 +976,23 @@ fn spawn_building_hierarchy(
         BuildingKind::RadarTower => (Vec3::new(3.0, 8.0, 3.0), bank.solar_blue_mat.clone()),
     };
 
+    let local_pos = origin.0.world_to_local(pos);
+    let local_rot = rot.as_quat();
+    let collider = Collider::compound(vec![(
+        Vec3::new(0.0, body_scale.y * 0.5, 0.0),
+        Quat::IDENTITY,
+        Collider::cuboid(body_scale.x, body_scale.y, body_scale.z),
+    )]);
+
     let root = commands
         .spawn((
-            Transform::default(),
+            Transform::from_translation(local_pos).with_rotation(local_rot),
             Visibility::default(),
             WorldPos64 { pos, rot },
+            RigidBody::Static,
+            collider,
+            Position(local_pos),
+            Rotation(local_rot),
         ))
         .with_children(|parent| {
             // LOD0: Detailed stylized industrial mesh (0..220m).

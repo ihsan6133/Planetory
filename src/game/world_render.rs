@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use avian3d::prelude::{Collider, Position, RigidBody, Rotation};
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::VisibilityRange,
@@ -362,9 +363,14 @@ pub fn update_planet_chunks_and_shaders(
         if desired != slot.tier
             && let Ok((mut mesh_comp, mut chunk_comp)) = q_chunk_mesh.get_mut(slot.entity)
         {
-            let new_handle = match desired {
-                ChunkLodTier::Coarse => slot.coarse_mesh.clone(),
-                ChunkLodTier::Mid | ChunkLodTier::Near => {
+            match desired {
+                ChunkLodTier::Coarse => {
+                    *mesh_comp = Mesh3d(slot.coarse_mesh.clone());
+                    commands
+                        .entity(slot.entity)
+                        .remove::<(RigidBody, Collider)>();
+                }
+                ChunkLodTier::Mid => {
                     let b_count = building_counts.get(&cid).copied().unwrap_or(0);
                     let (new_mesh, _) = build_chunk_mesh(
                         cid,
@@ -373,16 +379,38 @@ pub fn update_planet_chunks_and_shaders(
                         sim.world.deltas.get(&cid),
                         b_count,
                     );
-                    assets.meshes.add(new_mesh)
+                    *mesh_comp = Mesh3d(assets.meshes.add(new_mesh));
+                    commands
+                        .entity(slot.entity)
+                        .remove::<(RigidBody, Collider)>();
                 }
-            };
-            *mesh_comp = Mesh3d(new_handle);
+                ChunkLodTier::Near => {
+                    let b_count = building_counts.get(&cid).copied().unwrap_or(0);
+                    let (new_mesh, center_world) = build_chunk_mesh(
+                        cid,
+                        desired.subdivisions(),
+                        &sim.world.worldgen,
+                        sim.world.deltas.get(&cid),
+                        b_count,
+                    );
+                    let trimesh_opt = Collider::trimesh_from_mesh(&new_mesh);
+                    *mesh_comp = Mesh3d(assets.meshes.add(new_mesh));
+                    if let Some(collider) = trimesh_opt {
+                        commands.entity(slot.entity).insert((
+                            RigidBody::Static,
+                            collider,
+                            Position(origin.0.world_to_local(center_world)),
+                            Rotation(Quat::IDENTITY),
+                        ));
+                    }
+                }
+            }
             chunk_comp.subdivisions = desired.subdivisions();
             slot.tier = desired;
         }
     }
 
-    // Sync instanced grass tufts & surface pebbles on active near-player chunks (<= 185m).
+    // Sync instanced grass tufts & surface pebbles/rocks on active near-player chunks (<= 185m).
     let active_clutter_ids: HashSet<ChunkId> = if cam_alt < 190.0 {
         ChunkId::chunks_within_radius(sim.world.player.dir, 185.0, &planet)
             .into_iter()
@@ -421,6 +449,7 @@ pub fn update_planet_chunks_and_shaders(
                 &sim.world.worldgen,
                 sim.world.deltas.get(&cid),
                 &handles,
+                &origin,
             );
             handles.clutter_chunks.insert(cid, (fnd_count, ent));
         }
@@ -450,6 +479,13 @@ pub fn update_planet_chunks_and_shaders(
                     sim.world.deltas.get(&cid),
                     b_count,
                 );
+                if slot.tier == ChunkLodTier::Near
+                    && let Some(collider) = Collider::trimesh_from_mesh(&active_mesh)
+                {
+                    commands
+                        .entity(slot.entity)
+                        .insert((RigidBody::Static, collider));
+                }
                 let _ = assets.meshes.insert(mesh_comp.0.id(), active_mesh);
             }
         }
@@ -633,17 +669,19 @@ fn build_grass_tuft_mesh() -> Mesh {
     mesh
 }
 
-/// Spawns GPU-instanced grass tuft clumps and surface pebbles aligned to `local_up` on a near chunk.
+/// Spawns grass tufts, pebbles, and solid surface boulders aligned to `local_up` on a near chunk.
 fn spawn_chunk_clutter(
     commands: &mut Commands,
     chunk_id: ChunkId,
     worldgen: &WorldGenerator,
     delta: Option<&ChunkDelta>,
     handles: &PlanetRenderHandles,
+    origin: &FloatingOriginRes,
 ) -> Entity {
     let planet = worldgen.config();
     let center_dir = chunk_id.center_dir(planet.chunks_per_face);
     let center_world = worldgen.ground_position(center_dir);
+    let center_local = origin.0.world_to_local(center_world);
 
     let mut state = planet.seed
         ^ (u64::from(chunk_id.face).wrapping_mul(0x9E37_79B9_7F4A_7C15))
@@ -665,78 +703,108 @@ fn spawn_chunk_clutter(
         use_aabb: false,
     };
 
-    commands
-        .spawn((
-            Transform::default(),
-            Visibility::default(),
-            WorldPos64 {
-                pos: center_world,
-                rot: DQuat::IDENTITY,
-            },
-        ))
-        .with_children(|parent| {
-            let candidates = 110usize;
-            for idx in 0..candidates {
-                let u = f64::from(next_f32());
-                let v = f64::from(next_f32());
-                let yaw = f64::from(next_f32()) * std::f64::consts::TAU;
-                let scale_r = 0.75 + next_f32() * 0.65;
-                let is_pebble_candidate = idx % 5 == 0;
+    let mut boulder_shapes: Vec<(Vec3, Quat, Collider)> = Vec::new();
+    let mut entity_cmds = commands.spawn((
+        Transform::from_translation(center_local),
+        Visibility::default(),
+        WorldPos64 {
+            pos: center_world,
+            rot: DQuat::IDENTITY,
+        },
+    ));
+    entity_cmds.with_children(|parent| {
+        let candidates = 110usize;
+        for idx in 0..candidates {
+            let u = f64::from(next_f32());
+            let v = f64::from(next_f32());
+            let yaw = f64::from(next_f32()) * std::f64::consts::TAU;
+            let scale_r = 0.75 + next_f32() * 0.65;
+            let is_boulder_candidate = idx % 18 == 0;
+            let is_pebble_candidate = !is_boulder_candidate && idx % 5 == 0;
 
-                let dir = chunk_id.uv_to_dir(u, v, planet.chunks_per_face);
-                let sample = worldgen.sample_terrain(dir);
-                if sample.elevation <= planet.sea_level + 2.4 || sample.river_factor > 0.28 {
-                    continue;
-                }
-                if let Some(d) = delta
-                    && d.foundations.iter().any(|fnd| {
-                        great_circle_distance(dir, DVec3::from_array(fnd.dir), planet.radius)
-                            <= f64::from(fnd.radius) + 2.5
-                    })
-                {
-                    continue;
-                }
-
-                let normal = worldgen.sample_terrain_normal(dir);
-                let slope_cos = normal.dot(dir).clamp(0.0, 1.0);
-                let weights = compute_terrain_surface_weights(
-                    sample.elevation,
-                    slope_cos,
-                    sample.moisture,
-                    0.35,
-                    planet.sea_level,
-                );
-                if weights.grass < 0.42 {
-                    continue;
-                }
-
-                let world_p = worldgen.ground_position(dir);
-                let local_pos = (world_p - center_world).as_vec3();
-                // Align clutter base normal cleanly to local planetary normal with random yaw.
-                let local_rot = surface_orientation(normal, yaw).as_quat();
-
-                if is_pebble_candidate {
-                    parent.spawn((
-                        Mesh3d(handles.pebble_mesh.clone()),
-                        MeshMaterial3d(handles.pebble_mat.clone()),
-                        Transform::from_translation(local_pos)
-                            .with_rotation(local_rot)
-                            .with_scale(Vec3::new(scale_r * 1.25, scale_r * 0.55, scale_r * 0.95)),
-                        vis_range.clone(),
-                    ));
-                } else {
-                    parent.spawn((
-                        Mesh3d(handles.grass_tuft_mesh.clone()),
-                        MeshMaterial3d(handles.grass_tuft_mat.clone()),
-                        Transform::from_translation(local_pos - normal.as_vec3() * 0.04)
-                            .with_rotation(local_rot)
-                            .with_scale(Vec3::splat(scale_r)),
-                        vis_range.clone(),
-                    ));
-                }
+            let dir = chunk_id.uv_to_dir(u, v, planet.chunks_per_face);
+            let sample = worldgen.sample_terrain(dir);
+            if sample.elevation <= planet.sea_level + 2.4 || sample.river_factor > 0.28 {
+                continue;
             }
-        })
-        .id()
+            if let Some(d) = delta
+                && d.foundations.iter().any(|fnd| {
+                    great_circle_distance(dir, DVec3::from_array(fnd.dir), planet.radius)
+                        <= f64::from(fnd.radius) + 2.5
+                })
+            {
+                continue;
+            }
+
+            let normal = worldgen.sample_terrain_normal(dir);
+            let slope_cos = normal.dot(dir).clamp(0.0, 1.0);
+            let weights = compute_terrain_surface_weights(
+                sample.elevation,
+                slope_cos,
+                sample.moisture,
+                0.35,
+                planet.sea_level,
+            );
+            if weights.grass < 0.42 {
+                continue;
+            }
+
+            let world_p = worldgen.ground_position(dir);
+            let local_pos = (world_p - center_world).as_vec3();
+            // Align clutter base normal cleanly to local planetary normal with random yaw.
+            let local_rot = surface_orientation(normal, yaw).as_quat();
+
+            if is_boulder_candidate {
+                let b_radius = 0.68 * scale_r;
+                let b_height = 1.05 * scale_r;
+                let boulder_center = local_pos + normal.as_vec3() * (b_height * 0.35);
+                parent.spawn((
+                    Mesh3d(handles.pebble_mesh.clone()),
+                    MeshMaterial3d(handles.pebble_mat.clone()),
+                    Transform::from_translation(boulder_center)
+                        .with_rotation(local_rot)
+                        .with_scale(Vec3::new(
+                            b_radius / 0.24,
+                            (b_height * 0.5) / 0.24,
+                            b_radius / 0.24,
+                        )),
+                    vis_range.clone(),
+                ));
+                boulder_shapes.push((
+                    boulder_center,
+                    local_rot,
+                    Collider::cylinder(b_radius, b_height),
+                ));
+            } else if is_pebble_candidate {
+                parent.spawn((
+                    Mesh3d(handles.pebble_mesh.clone()),
+                    MeshMaterial3d(handles.pebble_mat.clone()),
+                    Transform::from_translation(local_pos)
+                        .with_rotation(local_rot)
+                        .with_scale(Vec3::new(scale_r * 1.25, scale_r * 0.55, scale_r * 0.95)),
+                    vis_range.clone(),
+                ));
+            } else {
+                parent.spawn((
+                    Mesh3d(handles.grass_tuft_mesh.clone()),
+                    MeshMaterial3d(handles.grass_tuft_mat.clone()),
+                    Transform::from_translation(local_pos - normal.as_vec3() * 0.04)
+                        .with_rotation(local_rot)
+                        .with_scale(Vec3::splat(scale_r)),
+                    vis_range.clone(),
+                ));
+            }
+        }
+    });
+    if !boulder_shapes.is_empty() {
+        entity_cmds.insert((
+            RigidBody::Static,
+            Collider::compound(boulder_shapes),
+            Position(center_local),
+            Rotation(Quat::IDENTITY),
+        ));
+    }
+    entity_cmds.id()
 }
 
 #[cfg(test)]
