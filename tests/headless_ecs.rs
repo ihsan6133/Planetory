@@ -235,7 +235,7 @@ fn floating_origin_recenter_preserves_exact_relative_offsets_across_player_camer
         let mut sim = app.world_mut().resource_mut::<SimWorldRes>();
         let (east, _, _) = surface_basis(initial_player_dir);
         let new_dir = (initial_player_dir + east * (260.0 / sim.world.config.radius)).normalize();
-        let new_pos = sim.world.worldgen.surface_or_sea_position(new_dir);
+        let new_pos = sim.world.worldgen.ground_position(new_dir);
         sim.world.player.dir = new_dir;
         sim.world.player.pos = new_pos;
         let mut control = app.world_mut().resource_mut::<PlayerControlState>();

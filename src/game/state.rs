@@ -6,8 +6,8 @@ use avian3d::prelude::{Position, Rotation};
 use bevy::prelude::*;
 use glam::DVec3;
 use planetory_sim::{
-    BuildingKind, ChunkId, FloatingOrigin, ItemKind, PlanetConfig, PlanetoryWorld, SnapConfig,
-    WorldStepReport,
+    BuildingKind, ChunkId, FloatingOrigin, ItemKind, PlanetConfig, PlanetoryWorld, RecipeId,
+    SnapConfig, WorldStepReport,
 };
 
 /// Active camera / view mode.
@@ -122,6 +122,8 @@ pub struct UiOverlayState {
     pub inspected_building_id: Option<u32>,
     pub selected_player_slot: Option<usize>,
     pub selected_craft_category: usize,
+    pub craft_ready_only: bool,
+    pub selected_recipe: Option<RecipeId>,
     pub show_controls_help: bool,
     pub egui_wants_pointer: bool,
     pub egui_wants_keyboard: bool,

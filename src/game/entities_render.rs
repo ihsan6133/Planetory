@@ -9,18 +9,116 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::VisibilityRange,
     ecs::system::SystemParam,
+    light::NotShadowCaster,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
 };
 use glam::{DQuat, DVec3};
 use planetory_sim::{
     AlertLevel, BuildingKind, ChunkId, ItemKind, MachineStatus, NativeWeapon, ResourceKind,
-    RocketPhase, SnapConfig, WorldGenerator, build_geodesic_spline, great_circle_distance,
-    surface_basis, surface_orientation, validate_freeform_placement,
+    ResourceVein, RocketPhase, SnapConfig, WorldGenerator, build_geodesic_spline,
+    great_circle_distance, surface_basis, surface_orientation, validate_freeform_placement,
 };
 
-use super::materials::{BeltFlowMaterial, BeltFlowUniform};
+use super::materials::{
+    BeltFlowMaterial, BeltFlowUniform, StylizedPropMaterial, with_normalized_height_uv,
+};
 use super::state::{FloatingOriginRes, PlayerControlState, SimWorldRes, ToolMode, WorldPos64};
+
+/// Radial embed depth (meters below `sample_terrain_radius`) anchoring trees and ore boulders into sloped ground.
+pub const PROP_GROUND_EMBED_M: f64 = 0.15;
+
+/// Marker component on spawned 3D mineral ore boulder entities.
+#[derive(Component)]
+pub struct OreRockVisual;
+
+/// Marker component on spawned tree root entities.
+#[derive(Component)]
+pub struct TreeVisual;
+
+/// Placement specification for one grounded 3D ore boulder in a vein cluster.
+#[derive(Clone, Copy, Debug)]
+pub struct GroundedOreRockSpec {
+    pub world_base_pos: DVec3,
+    pub normal: DVec3,
+    pub radius: f32,
+    pub height: f32,
+    pub yaw: f64,
+}
+
+/// Computes deterministic grounded placements for a 3D ore boulder cluster representing `vein`,
+/// embedding every boulder's base `0.15m` beneath its local `sample_terrain_radius`.
+#[must_use]
+pub fn compute_ore_cluster_specs(
+    vein: &ResourceVein,
+    worldgen: &WorldGenerator,
+) -> Vec<GroundedOreRockSpec> {
+    let planet_r = worldgen.config().radius;
+    let center_dir = vein.dir.normalize_or_zero();
+    let (east, north, _) = surface_basis(center_dir);
+
+    let mut state = worldgen.config().seed
+        ^ u64::from(vein.id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0x0E_B0_01_DE_AD_C0_DE_u64;
+    let mut next_f64 = || -> f64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 11) as f64 / ((1u64 << 53) as f64)
+    };
+
+    let mut rocks = Vec::with_capacity(8);
+    // Central primary outcrop boulder anchored directly on vein direction.
+    let center_r = worldgen.sample_terrain_radius(center_dir);
+    rocks.push(GroundedOreRockSpec {
+        world_base_pos: center_dir * (center_r - PROP_GROUND_EMBED_M),
+        normal: worldgen.sample_terrain_normal(center_dir),
+        radius: 0.92,
+        height: 1.38,
+        yaw: next_f64() * std::f64::consts::TAU,
+    });
+
+    // Scatter 7 smaller boulder formations across the deposit footprint, each grounded at its own terrain radius.
+    let outer_count = 7usize;
+    let max_offset = f64::from(vein.radius * 0.72).clamp(2.4, 5.8);
+    for k in 0..outer_count {
+        let base_angle = (k as f64 / outer_count as f64) * std::f64::consts::TAU;
+        let angle = base_angle + (next_f64() - 0.5) * 0.55;
+        let dist = 1.65 + next_f64() * (max_offset - 1.65);
+        let offset_tan = east * (angle.cos() * dist) + north * (angle.sin() * dist);
+        let rock_dir = (center_dir + offset_tan / planet_r).normalize();
+        let rock_r = worldgen.sample_terrain_radius(rock_dir);
+        rocks.push(GroundedOreRockSpec {
+            world_base_pos: rock_dir * (rock_r - PROP_GROUND_EMBED_M),
+            normal: worldgen.sample_terrain_normal(rock_dir),
+            radius: 0.48 + (next_f64() as f32) * 0.36,
+            height: 0.68 + (next_f64() as f32) * 0.55,
+            yaw: next_f64() * std::f64::consts::TAU,
+        });
+    }
+
+    rocks
+}
+
+/// Computes deterministic tree root base world position embedded `0.15m` below `sample_terrain_radius`.
+#[must_use]
+pub fn grounded_tree_base(tree_dir: DVec3, worldgen: &WorldGenerator) -> DVec3 {
+    let dir = tree_dir.normalize_or_zero();
+    dir * (worldgen.sample_terrain_radius(dir) - PROP_GROUND_EMBED_M)
+}
+
+/// Returns `true` if `tree_dir` encroaches within any mineral vein's clear radius.
+#[must_use]
+pub fn tree_overlaps_any_vein<'a>(
+    tree_dir: DVec3,
+    veins: impl IntoIterator<Item = &'a ResourceVein>,
+    planet_radius: f64,
+) -> bool {
+    veins
+        .into_iter()
+        .any(|v| great_circle_distance(tree_dir, v.dir, planet_radius) <= f64::from(v.radius) + 1.8)
+}
 
 /// Shared procedural mesh and stylized industrial material cache.
 #[derive(Resource)]
@@ -29,28 +127,29 @@ pub struct VisualAssetBank {
     pub unit_cyl: Handle<Mesh>,
     pub unit_cone: Handle<Mesh>,
     pub unit_sphere: Handle<Mesh>,
+    pub ore_rock_mesh: Handle<Mesh>,
     pub belt_mat: Handle<BeltFlowMaterial>,
-    pub steel_mat: Handle<StandardMaterial>,
-    pub hazard_yellow_mat: Handle<StandardMaterial>,
-    pub safety_orange_mat: Handle<StandardMaterial>,
-    pub concrete_mat: Handle<StandardMaterial>,
-    pub solar_blue_mat: Handle<StandardMaterial>,
-    pub wood_trunk_mat: Handle<StandardMaterial>,
-    pub foliage_mat: Handle<StandardMaterial>,
+    pub steel_mat: Handle<StylizedPropMaterial>,
+    pub hazard_yellow_mat: Handle<StylizedPropMaterial>,
+    pub safety_orange_mat: Handle<StylizedPropMaterial>,
+    pub concrete_mat: Handle<StylizedPropMaterial>,
+    pub solar_blue_mat: Handle<StylizedPropMaterial>,
+    pub wood_trunk_mat: Handle<StylizedPropMaterial>,
+    pub foliage_mat: Handle<StylizedPropMaterial>,
     pub led_green_mat: Handle<StandardMaterial>,
     pub led_amber_mat: Handle<StandardMaterial>,
     pub led_red_mat: Handle<StandardMaterial>,
     pub led_idle_mat: Handle<StandardMaterial>,
-    pub orbital_glow_mat: Handle<StandardMaterial>,
-    pub native_hut_mat: Handle<StandardMaterial>,
+    pub orbital_glow_mat: Handle<StylizedPropMaterial>,
+    pub native_hut_mat: Handle<StylizedPropMaterial>,
     pub campfire_mat: Handle<StandardMaterial>,
-    pub raider_mat: Handle<StandardMaterial>,
-    pub rocket_body_mat: Handle<StandardMaterial>,
+    pub raider_mat: Handle<StylizedPropMaterial>,
+    pub rocket_body_mat: Handle<StylizedPropMaterial>,
     pub plume_mat: Handle<StandardMaterial>,
-    pub rail_mat: Handle<StandardMaterial>,
+    pub rail_mat: Handle<StylizedPropMaterial>,
     pub wake_mat: Handle<StandardMaterial>,
-    pub item_mats: HashMap<ItemKind, Handle<StandardMaterial>>,
-    pub vein_mats: HashMap<ResourceKind, Handle<StandardMaterial>>,
+    pub item_mats: HashMap<ItemKind, Handle<StylizedPropMaterial>>,
+    pub vein_mats: HashMap<ResourceKind, Handle<StylizedPropMaterial>>,
 }
 
 /// Tracks active visual root entities mapped from simulation IDs.
@@ -83,6 +182,7 @@ pub fn init_visual_asset_bank(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
+    mut prop_mats: ResMut<Assets<StylizedPropMaterial>>,
     mut belt_mats: ResMut<Assets<BeltFlowMaterial>>,
 ) {
     let mut item_mats = HashMap::new();
@@ -90,64 +190,90 @@ pub fn init_visual_asset_bank(
         let [r, g, b] = kind.meta().color_rgb;
         item_mats.insert(
             kind,
-            mats.add(StandardMaterial {
-                base_color: Color::srgb_u8(r, g, b),
-                perceptual_roughness: 0.45,
-                ..default()
-            }),
+            prop_mats.add(StylizedPropMaterial::new(
+                Color::srgb_u8(r, g, b),
+                0.55,
+                0.0,
+                LinearRgba::BLACK,
+                false,
+                0.25,
+                false,
+            )),
         );
     }
 
     let mut vein_mats = HashMap::new();
     vein_mats.insert(
         ResourceKind::IronOre,
-        mats.add(StandardMaterial {
-            base_color: Color::srgb(0.42, 0.56, 0.72),
-            metallic: 0.45,
-            perceptual_roughness: 0.4,
-            ..default()
-        }),
+        prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.42, 0.56, 0.72),
+            0.52,
+            0.35,
+            LinearRgba::BLACK,
+            false,
+            0.75,
+            false,
+        )),
     );
     vein_mats.insert(
         ResourceKind::CopperOre,
-        mats.add(StandardMaterial {
-            base_color: Color::srgb(0.86, 0.46, 0.22),
-            metallic: 0.4,
-            perceptual_roughness: 0.45,
-            ..default()
-        }),
+        prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.86, 0.46, 0.22),
+            0.55,
+            0.32,
+            LinearRgba::BLACK,
+            false,
+            0.75,
+            false,
+        )),
     );
     vein_mats.insert(
         ResourceKind::Coal,
-        mats.add(StandardMaterial {
-            base_color: Color::srgb(0.14, 0.15, 0.17),
-            perceptual_roughness: 0.85,
-            ..default()
-        }),
+        prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.14, 0.15, 0.17),
+            0.90,
+            0.0,
+            LinearRgba::BLACK,
+            false,
+            0.75,
+            false,
+        )),
     );
     vein_mats.insert(
         ResourceKind::Stone,
-        mats.add(StandardMaterial {
-            base_color: Color::srgb(0.62, 0.60, 0.54),
-            perceptual_roughness: 0.85,
-            ..default()
-        }),
+        prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.62, 0.60, 0.54),
+            0.90,
+            0.0,
+            LinearRgba::BLACK,
+            false,
+            0.75,
+            false,
+        )),
     );
     vein_mats.insert(
         ResourceKind::CrudeOil,
-        mats.add(StandardMaterial {
-            base_color: Color::srgb(0.12, 0.08, 0.18),
-            perceptual_roughness: 0.15,
-            metallic: 0.2,
-            ..default()
-        }),
+        prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.12, 0.08, 0.18),
+            0.20,
+            0.15,
+            LinearRgba::BLACK,
+            false,
+            0.60,
+            false,
+        )),
     );
 
     let bank = VisualAssetBank {
-        unit_box: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        unit_cyl: meshes.add(Cylinder::new(0.5, 1.0)),
-        unit_cone: meshes.add(Cone::new(0.5, 1.0)),
-        unit_sphere: meshes.add(Sphere::new(0.5).mesh().uv(12, 8)),
+        unit_box: meshes.add(with_normalized_height_uv(Mesh::from(Cuboid::new(
+            1.0, 1.0, 1.0,
+        )))),
+        unit_cyl: meshes.add(with_normalized_height_uv(Mesh::from(Cylinder::new(
+            0.5, 1.0,
+        )))),
+        unit_cone: meshes.add(with_normalized_height_uv(Mesh::from(Cone::new(0.5, 1.0)))),
+        unit_sphere: meshes.add(with_normalized_height_uv(Sphere::new(0.5).mesh().uv(12, 8))),
+        ore_rock_mesh: meshes.add(build_ore_rock_mesh()),
         belt_mat: belt_mats.add(BeltFlowMaterial {
             params: BeltFlowUniform {
                 base_color: LinearRgba::new(0.18, 0.20, 0.24, 1.0),
@@ -155,43 +281,69 @@ pub fn init_visual_asset_bank(
                 params: Vec4::new(1.6, 10.0, 0.0, 0.0),
             },
         }),
-        steel_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.32, 0.36, 0.40),
-            metallic: 0.55,
-            perceptual_roughness: 0.55,
-            ..default()
-        }),
-        hazard_yellow_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.95, 0.72, 0.04),
-            perceptual_roughness: 0.45,
-            ..default()
-        }),
-        safety_orange_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.91, 0.36, 0.03),
-            perceptual_roughness: 0.45,
-            ..default()
-        }),
-        concrete_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.64, 0.65, 0.67),
-            perceptual_roughness: 0.9,
-            ..default()
-        }),
-        solar_blue_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.14, 0.36, 0.72),
-            metallic: 0.4,
-            perceptual_roughness: 0.2,
-            ..default()
-        }),
-        wood_trunk_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.42, 0.28, 0.16),
-            perceptual_roughness: 0.9,
-            ..default()
-        }),
-        foliage_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.18, 0.46, 0.21),
-            perceptual_roughness: 0.8,
-            ..default()
-        }),
+        steel_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.32, 0.36, 0.40),
+            0.55,
+            0.45,
+            LinearRgba::BLACK,
+            false,
+            0.35,
+            false,
+        )),
+        hazard_yellow_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.95, 0.72, 0.04),
+            0.50,
+            0.0,
+            LinearRgba::BLACK,
+            false,
+            0.30,
+            false,
+        )),
+        safety_orange_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.91, 0.36, 0.03),
+            0.50,
+            0.0,
+            LinearRgba::BLACK,
+            false,
+            0.30,
+            false,
+        )),
+        concrete_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.64, 0.65, 0.67),
+            0.94,
+            0.0,
+            LinearRgba::BLACK,
+            false,
+            0.25,
+            false,
+        )),
+        solar_blue_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.14, 0.36, 0.72),
+            0.25,
+            0.35,
+            LinearRgba::BLACK,
+            false,
+            0.20,
+            false,
+        )),
+        wood_trunk_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.38, 0.24, 0.14),
+            0.94,
+            0.0,
+            LinearRgba::BLACK,
+            false,
+            0.70,
+            false,
+        )),
+        foliage_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.18, 0.44, 0.18),
+            0.94,
+            0.0,
+            LinearRgba::BLACK,
+            true,
+            1.0,
+            false,
+        )),
         led_green_mat: mats.add(StandardMaterial {
             base_color: Color::srgb(0.2, 1.0, 0.3),
             emissive: LinearRgba::new(0.4, 3.2, 0.6, 1.0),
@@ -212,45 +364,62 @@ pub fn init_visual_asset_bank(
             emissive: LinearRgba::new(0.4, 0.9, 1.8, 1.0),
             ..default()
         }),
-        orbital_glow_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.65, 0.2),
-            emissive: LinearRgba::new(3.2, 1.5, 0.3, 1.0),
-            unlit: true,
-            ..default()
-        }),
-        native_hut_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.68, 0.52, 0.34),
-            perceptual_roughness: 0.9,
-            ..default()
-        }),
+        orbital_glow_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(1.0, 0.65, 0.2),
+            0.40,
+            0.0,
+            LinearRgba::new(2.4, 1.1, 0.25, 1.0),
+            false,
+            0.0,
+            false,
+        )),
+        native_hut_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.68, 0.52, 0.34),
+            0.94,
+            0.0,
+            LinearRgba::BLACK,
+            false,
+            0.55,
+            false,
+        )),
         campfire_mat: mats.add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.45, 0.1),
             emissive: LinearRgba::new(3.5, 1.2, 0.2, 1.0),
             ..default()
         }),
-        raider_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.78, 0.24, 0.18),
-            perceptual_roughness: 0.65,
-            ..default()
-        }),
-        rocket_body_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.93, 0.94, 0.96),
-            metallic: 0.3,
-            perceptual_roughness: 0.35,
-            ..default()
-        }),
+        raider_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.78, 0.24, 0.18),
+            0.68,
+            0.0,
+            LinearRgba::BLACK,
+            false,
+            0.35,
+            false,
+        )),
+        rocket_body_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.93, 0.94, 0.96),
+            0.35,
+            0.25,
+            LinearRgba::BLACK,
+            false,
+            0.25,
+            false,
+        )),
         plume_mat: mats.add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.68, 0.15),
             emissive: LinearRgba::new(4.5, 2.2, 0.4, 1.0),
             unlit: true,
             ..default()
         }),
-        rail_mat: mats.add(StandardMaterial {
-            base_color: Color::srgb(0.45, 0.46, 0.48),
-            metallic: 0.6,
-            perceptual_roughness: 0.5,
-            ..default()
-        }),
+        rail_mat: prop_mats.add(StylizedPropMaterial::new(
+            Color::srgb(0.45, 0.46, 0.48),
+            0.55,
+            0.45,
+            LinearRgba::BLACK,
+            false,
+            0.0,
+            false,
+        )),
         wake_mat: mats.add(StandardMaterial {
             base_color: Color::srgba(0.85, 0.96, 1.0, 0.72),
             alpha_mode: AlphaMode::Blend,
@@ -263,6 +432,89 @@ pub fn init_visual_asset_bank(
 
     commands.insert_resource(bank);
     commands.init_resource::<SyncedVisualRegistry>();
+}
+
+/// Spawns grounded tree entities with trunks, canopies, and colliders for a single terrain chunk.
+fn spawn_chunk_flora_trees(
+    commands: &mut Commands,
+    cid: ChunkId,
+    world: &planetory_sim::PlanetoryWorld,
+    origin: &FloatingOriginRes,
+    bank: &VisualAssetBank,
+) -> Vec<Entity> {
+    let chunk = world
+        .chunk_cache
+        .get(&cid)
+        .cloned()
+        .unwrap_or_else(|| world.worldgen.generate_chunk(cid));
+    let cleared = world
+        .deltas
+        .get(&cid)
+        .map(|d| d.cleared_trees.as_slice())
+        .unwrap_or(&[]);
+    let active_trees = WorldGenerator::active_trees(&chunk, cleared);
+    let mut spawned = Vec::with_capacity(active_trees.len());
+    for tree in active_trees {
+        if tree_overlaps_any_vein(tree.dir, world.factory.veins.values(), world.config.radius) {
+            continue;
+        }
+        let tree_dir = tree.dir.normalize_or_zero();
+        let tree_base_pos = grounded_tree_base(tree_dir, &world.worldgen);
+        let rot = surface_orientation(tree_dir, f64::from(tree.index) * 1.1);
+        let local_pos = origin.0.world_to_local(tree_base_pos);
+        let local_rot = rot.as_quat();
+        let trunk_h = tree.height * 0.5;
+        let root = commands
+            .spawn((
+                Transform::from_translation(local_pos).with_rotation(local_rot),
+                Visibility::default(),
+                WorldPos64 {
+                    pos: tree_base_pos,
+                    rot,
+                },
+                TreeVisual,
+                RigidBody::Static,
+                Collider::compound(vec![(
+                    Vec3::new(0.0, trunk_h * 0.5, 0.0),
+                    Quat::IDENTITY,
+                    Collider::cylinder(0.32, trunk_h),
+                )]),
+                Position(local_pos),
+                Rotation(local_rot),
+                VisibilityRange {
+                    start_margin: 0.0..0.0,
+                    end_margin: 340.0..410.0,
+                    use_aabb: false,
+                },
+            ))
+            .with_children(|parent| {
+                let tree_vis = VisibilityRange {
+                    start_margin: 0.0..0.0,
+                    end_margin: 260.0..330.0,
+                    use_aabb: false,
+                };
+                parent.spawn((
+                    Mesh3d(bank.unit_cyl.clone()),
+                    MeshMaterial3d(bank.wood_trunk_mat.clone()),
+                    Transform::from_xyz(0.0, trunk_h * 0.5, 0.0)
+                        .with_scale(Vec3::new(0.45, trunk_h, 0.45)),
+                    tree_vis.clone(),
+                ));
+                parent.spawn((
+                    Mesh3d(bank.unit_cone.clone()),
+                    MeshMaterial3d(bank.foliage_mat.clone()),
+                    Transform::from_xyz(0.0, tree.height * 0.65, 0.0).with_scale(Vec3::new(
+                        tree.canopy_radius * 2.0,
+                        tree.height * 0.72,
+                        tree.canopy_radius * 2.0,
+                    )),
+                    tree_vis,
+                ));
+            })
+            .id();
+        spawned.push(root);
+    }
+    spawned
 }
 
 /// Synchronizes all factory structures, LODs, status LEDs, flora, veins, belts, trains, ships,
@@ -368,59 +620,61 @@ pub fn sync_world_visuals_system(
         }
     }
 
-    // 4. Resource Veins within 520m of player (with solid central ore node outcrop collider).
+    // 4. Resource Veins within 520m of player: spawn individually grounded 3D ore boulder clusters.
     for vein in world.factory.veins.values() {
         if registry.veins_spawned.contains(&vein.id) {
             continue;
         }
         if great_circle_distance(vein.dir, world.player.dir, world.config.radius) <= 520.0 {
-            let rot = surface_orientation(vein.dir, (vein.id as f64) * 0.7);
-            let vein_world_pos = vein.world_pos + vein.dir * 0.15;
-            let local_pos = origin.0.world_to_local(vein_world_pos);
-            let local_rot = rot.as_quat();
             let mat = bank
                 .vein_mats
                 .get(&vein.kind)
                 .cloned()
                 .unwrap_or_else(|| bank.steel_mat.clone());
-            commands
-                .spawn((
-                    Transform::from_translation(local_pos).with_rotation(local_rot),
-                    Visibility::default(),
-                    WorldPos64 {
-                        pos: vein_world_pos,
-                        rot,
-                    },
-                    RigidBody::Static,
-                    Collider::compound(vec![(
-                        Vec3::new(0.0, 0.7, 0.0),
-                        Quat::IDENTITY,
-                        Collider::cylinder(0.95, 1.4),
-                    )]),
-                    Position(local_pos),
-                    Rotation(local_rot),
-                    VisibilityRange {
-                        start_margin: 0.0..0.0,
-                        end_margin: 420.0..500.0,
-                        use_aabb: false,
-                    },
-                ))
-                .with_children(|parent| {
-                    parent.spawn((
-                        Mesh3d(bank.unit_cyl.clone()),
-                        MeshMaterial3d(mat.clone()),
-                        Transform::from_scale(Vec3::new(
-                            vein.radius * 1.4,
-                            0.45,
-                            vein.radius * 1.4,
-                        )),
-                    ));
-                    parent.spawn((
-                        Mesh3d(bank.unit_cyl.clone()),
-                        MeshMaterial3d(mat),
-                        Transform::from_xyz(0.0, 0.7, 0.0).with_scale(Vec3::new(1.9, 1.4, 1.9)),
-                    ));
-                });
+            for spec in compute_ore_cluster_specs(vein, &world.worldgen) {
+                let rot = surface_orientation(spec.normal, spec.yaw);
+                let local_pos = origin.0.world_to_local(spec.world_base_pos);
+                let local_rot = rot.as_quat();
+                commands
+                    .spawn((
+                        Transform::from_translation(local_pos).with_rotation(local_rot),
+                        Visibility::default(),
+                        WorldPos64 {
+                            pos: spec.world_base_pos,
+                            rot,
+                        },
+                        OreRockVisual,
+                        RigidBody::Static,
+                        Collider::compound(vec![(
+                            Vec3::new(0.0, spec.height * 0.5, 0.0),
+                            Quat::IDENTITY,
+                            Collider::cylinder(spec.radius * 0.85, spec.height),
+                        )]),
+                        Position(local_pos),
+                        Rotation(local_rot),
+                        VisibilityRange {
+                            start_margin: 0.0..0.0,
+                            end_margin: 420.0..500.0,
+                            use_aabb: false,
+                        },
+                    ))
+                    .with_children(|parent| {
+                        parent.spawn((
+                            Mesh3d(bank.ore_rock_mesh.clone()),
+                            MeshMaterial3d(mat.clone()),
+                            Transform::from_scale(Vec3::new(
+                                spec.radius * 2.0,
+                                spec.height,
+                                spec.radius * 2.0,
+                            )),
+                            VisibilityRange {
+                                start_margin: 0.0..0.0,
+                                end_margin: 420.0..500.0,
+                                use_aabb: false,
+                            },
+                        ));
+                    });
+            }
             registry.veins_spawned.insert(vein.id);
         }
     }
@@ -443,81 +697,34 @@ pub fn sync_world_visuals_system(
             }
         }
     }
-    for &cid in &near_chunks {
-        let cleared_len = world.deltas.get(&cid).map_or(0, |d| d.cleared_trees.len());
-        let needs_spawn = match registry.chunk_flora.get(&cid) {
-            None => true,
-            Some((prev_len, _)) => *prev_len != cleared_len,
-        };
-        if needs_spawn {
-            if let Some((_, old_ents)) = registry.chunk_flora.remove(&cid) {
-                for e in old_ents {
-                    commands.entity(e).despawn();
-                }
+    let mut pending_tree_chunks: Vec<(f64, ChunkId, usize)> = near_chunks
+        .iter()
+        .filter_map(|&cid| {
+            let cleared_len = world.deltas.get(&cid).map_or(0, |d| d.cleared_trees.len());
+            let needs_spawn = match registry.chunk_flora.get(&cid) {
+                None => true,
+                Some((prev_len, _)) => *prev_len != cleared_len,
+            };
+            needs_spawn.then(|| {
+                let d = planetory_sim::great_circle_distance(
+                    world.player.dir,
+                    cid.center_dir(world.config.chunks_per_face),
+                    world.config.radius,
+                );
+                (d, cid, cleared_len)
+            })
+        })
+        .collect();
+    pending_tree_chunks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let tree_chunk_budget = if registry.chunk_flora.len() < 8 { 4 } else { 1 };
+    for (_, cid, cleared_len) in pending_tree_chunks.into_iter().take(tree_chunk_budget) {
+        if let Some((_, old_ents)) = registry.chunk_flora.remove(&cid) {
+            for e in old_ents {
+                commands.entity(e).despawn();
             }
-            let chunk = world
-                .chunk_cache
-                .get(&cid)
-                .cloned()
-                .unwrap_or_else(|| world.worldgen.generate_chunk(cid));
-            let cleared = world
-                .deltas
-                .get(&cid)
-                .map(|d| d.cleared_trees.as_slice())
-                .unwrap_or(&[]);
-            let active_trees = WorldGenerator::active_trees(&chunk, cleared);
-            let mut spawned = Vec::with_capacity(active_trees.len());
-            for tree in active_trees {
-                let rot = surface_orientation(tree.dir, f64::from(tree.index) * 1.1);
-                let local_pos = origin.0.world_to_local(tree.world_pos);
-                let local_rot = rot.as_quat();
-                let trunk_h = tree.height * 0.5;
-                let root = commands
-                    .spawn((
-                        Transform::from_translation(local_pos).with_rotation(local_rot),
-                        Visibility::default(),
-                        WorldPos64 {
-                            pos: tree.world_pos,
-                            rot,
-                        },
-                        RigidBody::Static,
-                        Collider::compound(vec![(
-                            Vec3::new(0.0, trunk_h * 0.5, 0.0),
-                            Quat::IDENTITY,
-                            Collider::cylinder(0.32, trunk_h),
-                        )]),
-                        Position(local_pos),
-                        Rotation(local_rot),
-                        VisibilityRange {
-                            start_margin: 0.0..0.0,
-                            end_margin: 340.0..410.0,
-                            use_aabb: false,
-                        },
-                    ))
-                    .with_children(|parent| {
-                        parent.spawn((
-                            Mesh3d(bank.unit_cyl.clone()),
-                            MeshMaterial3d(bank.wood_trunk_mat.clone()),
-                            Transform::from_xyz(0.0, trunk_h * 0.5, 0.0)
-                                .with_scale(Vec3::new(0.45, trunk_h, 0.45)),
-                        ));
-                        parent.spawn((
-                            Mesh3d(bank.unit_cone.clone()),
-                            MeshMaterial3d(bank.foliage_mat.clone()),
-                            Transform::from_xyz(0.0, tree.height * 0.65, 0.0).with_scale(
-                                Vec3::new(
-                                    tree.canopy_radius * 2.0,
-                                    tree.height * 0.72,
-                                    tree.canopy_radius * 2.0,
-                                ),
-                            ),
-                        ));
-                    })
-                    .id();
-                spawned.push(root);
-            }
-            registry.chunk_flora.insert(cid, (cleared_len, spawned));
         }
+        let spawned = spawn_chunk_flora_trees(&mut commands, cid, world, &origin, &bank);
+        registry.chunk_flora.insert(cid, (cleared_len, spawned));
     }
 
     // 6. Native Humanoid Settlements (Huts + Glowing Campfires).
@@ -535,6 +742,7 @@ pub fn sync_world_visuals_system(
                 pos: s.blueprint.campfire_pos + s.blueprint.center_dir * 0.6,
                 rot: c_rot,
             },
+            NotShadowCaster,
         ));
         for (idx, &h_pos) in s.blueprint.house_positions.iter().enumerate() {
             let h_dir = h_pos.normalize_or_zero();
@@ -564,15 +772,22 @@ pub fn sync_world_visuals_system(
                     },
                 ))
                 .with_children(|p| {
+                    let hut_vis = VisibilityRange {
+                        start_margin: 0.0..0.0,
+                        end_margin: 550.0..650.0,
+                        use_aabb: false,
+                    };
                     p.spawn((
                         Mesh3d(bank.unit_box.clone()),
                         MeshMaterial3d(bank.native_hut_mat.clone()),
                         Transform::from_xyz(0.0, 1.3, 0.0).with_scale(Vec3::new(3.2, 2.6, 3.2)),
+                        hut_vis.clone(),
                     ));
                     p.spawn((
                         Mesh3d(bank.unit_cone.clone()),
                         MeshMaterial3d(bank.safety_orange_mat.clone()),
                         Transform::from_xyz(0.0, 3.3, 0.0).with_scale(Vec3::new(4.2, 1.8, 4.2)),
+                        hut_vis,
                     ));
                 });
         }
@@ -597,7 +812,7 @@ pub fn sync_dynamic_pools_system(
     mut q_pool_items: Query<(
         &mut Transform,
         &mut Visibility,
-        &mut MeshMaterial3d<StandardMaterial>,
+        &mut MeshMaterial3d<StylizedPropMaterial>,
     )>,
     mut gizmos: Gizmos,
 ) {
@@ -996,16 +1211,17 @@ fn spawn_building_hierarchy(
         ))
         .with_children(|parent| {
             // LOD0: Detailed stylized industrial mesh (0..220m).
+            let lod0_vis = VisibilityRange {
+                start_margin: 0.0..0.0,
+                end_margin: 195.0..235.0,
+                use_aabb: false,
+            };
             parent
                 .spawn((
                     Mesh3d(bank.unit_box.clone()),
                     MeshMaterial3d(bank.steel_mat.clone()),
                     Transform::from_xyz(0.0, body_scale.y * 0.5, 0.0).with_scale(body_scale),
-                    VisibilityRange {
-                        start_margin: 0.0..0.0,
-                        end_margin: 195.0..235.0,
-                        use_aabb: false,
-                    },
+                    lod0_vis.clone(),
                 ))
                 .with_children(|det| {
                     // Safety accent top cap or secondary silhouette part.
@@ -1013,6 +1229,7 @@ fn spawn_building_hierarchy(
                         Mesh3d(bank.unit_box.clone()),
                         MeshMaterial3d(accent_mat.clone()),
                         Transform::from_xyz(0.0, 0.55, 0.0).with_scale(Vec3::new(0.82, 0.25, 0.82)),
+                        lod0_vis.clone(),
                     ));
                     if matches!(kind, BuildingKind::Smelter | BuildingKind::CoalGenerator) {
                         det.spawn((
@@ -1020,6 +1237,7 @@ fn spawn_building_hierarchy(
                             MeshMaterial3d(bank.steel_mat.clone()),
                             Transform::from_xyz(0.25, 0.9, 0.25)
                                 .with_scale(Vec3::new(0.22, 0.9, 0.22)),
+                            lod0_vis.clone(),
                         ));
                     } else if kind == BuildingKind::RocketSilo {
                         det.spawn((
@@ -1027,12 +1245,14 @@ fn spawn_building_hierarchy(
                             MeshMaterial3d(bank.rocket_body_mat.clone()),
                             Transform::from_xyz(0.0, 1.4, 0.0)
                                 .with_scale(Vec3::new(0.24, 2.2, 0.24)),
+                            lod0_vis.clone(),
                         ));
                         det.spawn((
                             Mesh3d(bank.unit_box.clone()),
                             MeshMaterial3d(bank.safety_orange_mat.clone()),
                             Transform::from_xyz(0.32, 1.3, 0.0)
                                 .with_scale(Vec3::new(0.14, 2.4, 0.14)),
+                            lod0_vis,
                         ));
                     }
                 });
@@ -1042,6 +1262,7 @@ fn spawn_building_hierarchy(
                 Mesh3d(bank.unit_box.clone()),
                 MeshMaterial3d(accent_mat),
                 Transform::from_xyz(0.0, body_scale.y * 0.5, 0.0).with_scale(body_scale),
+                NotShadowCaster,
                 VisibilityRange {
                     start_margin: 190.0..230.0,
                     end_margin: 620.0..720.0,
@@ -1054,6 +1275,7 @@ fn spawn_building_hierarchy(
                 Mesh3d(bank.unit_sphere.clone()),
                 MeshMaterial3d(bank.orbital_glow_mat.clone()),
                 Transform::from_xyz(0.0, body_scale.y + 3.0, 0.0).with_scale(Vec3::splat(6.5)),
+                NotShadowCaster,
                 VisibilityRange {
                     start_margin: 580.0..660.0,
                     end_margin: 26000.0..28000.0,
@@ -1069,6 +1291,7 @@ fn spawn_building_hierarchy(
                         MeshMaterial3d(led_mat),
                         Transform::from_xyz(0.0, body_scale.y + 1.1, 0.0)
                             .with_scale(Vec3::splat(0.95)),
+                        NotShadowCaster,
                     ))
                     .id();
             }
@@ -1135,15 +1358,15 @@ fn sync_simple_pool<F>(
     pool: &mut Vec<Entity>,
     needed: usize,
     mesh: &Handle<Mesh>,
-    default_mat: &Handle<StandardMaterial>,
+    default_mat: &Handle<StylizedPropMaterial>,
     q_items: &mut Query<(
         &mut Transform,
         &mut Visibility,
-        &mut MeshMaterial3d<StandardMaterial>,
+        &mut MeshMaterial3d<StylizedPropMaterial>,
     )>,
     mut fill_fn: F,
 ) where
-    F: FnMut(usize) -> (Transform, Handle<StandardMaterial>),
+    F: FnMut(usize) -> (Transform, Handle<StylizedPropMaterial>),
 {
     while pool.len() < needed {
         let ent = commands
@@ -1168,5 +1391,281 @@ fn sync_simple_pool<F>(
                 *vis = Visibility::Hidden;
             }
         }
+    }
+}
+
+/// Builds an indexed, smooth-shaded 3D ore boulder mesh with bottom seated strictly at `y = 0.0`,
+/// crown apex at `y = 1.0`, normalized vertical `uv.y` gradient coordinates, and vertex-averaged smooth normals.
+#[must_use]
+fn build_ore_rock_mesh() -> Mesh {
+    const SIDES: usize = 10;
+    let ring = |y: f32, r_base: f32, phase: f32, wobble: f32| -> [Vec3; SIDES] {
+        std::array::from_fn(|i| {
+            let a = (i as f32 / SIDES as f32) * std::f32::consts::TAU + phase;
+            let r = r_base * (1.0 + wobble * (a * 3.0 + y * 5.0).sin());
+            Vec3::new(a.cos() * r, y, a.sin() * r)
+        })
+    };
+
+    let r0 = ring(0.0, 0.48, 0.0, 0.08);
+    let r1 = ring(0.42, 0.56, 0.22, 0.14);
+    let r2 = ring(0.78, 0.36, 0.44, 0.15);
+    let apex = Vec3::new(0.03, 1.0, -0.02);
+
+    let mut raw_pos = Vec::with_capacity(SIDES * 3 + 1);
+    raw_pos.extend_from_slice(&r0);
+    raw_pos.extend_from_slice(&r1);
+    raw_pos.extend_from_slice(&r2);
+    raw_pos.push(apex);
+    let apex_idx = (SIDES * 3) as u32;
+
+    let mut indices = Vec::with_capacity(SIDES * 15);
+    for i in 0..SIDES {
+        let next = (i + 1) % SIDES;
+        let i0 = i as u32;
+        let n0 = next as u32;
+        let i1 = (SIDES + i) as u32;
+        let n1 = (SIDES + next) as u32;
+        let i2 = (SIDES * 2 + i) as u32;
+        let n2 = (SIDES * 2 + next) as u32;
+        indices.extend_from_slice(&[
+            i0, i1, n0, n0, i1, n1, i1, i2, n1, n1, i2, n2, i2, apex_idx, n2,
+        ]);
+    }
+
+    let mut accum_normals = vec![Vec3::ZERO; raw_pos.len()];
+    for tri in indices.chunks_exact(3) {
+        let (a, b, c) = (
+            raw_pos[tri[0] as usize],
+            raw_pos[tri[1] as usize],
+            raw_pos[tri[2] as usize],
+        );
+        let face_area_n = (b - a).cross(c - a);
+        for &vi in tri {
+            accum_normals[vi as usize] += face_area_n;
+        }
+    }
+
+    let positions: Vec<[f32; 3]> = raw_pos.iter().map(|p| p.to_array()).collect();
+    let normals: Vec<[f32; 3]> = accum_normals
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| {
+            if idx == apex_idx as usize {
+                Vec3::Y.to_array()
+            } else {
+                n.normalize_or(Vec3::Y).to_array()
+            }
+        })
+        .collect();
+    let uvs: Vec<[f32; 2]> = raw_pos
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| [(idx % SIDES) as f32 / SIDES as f32, p.y.clamp(0.0, 1.0)])
+        .collect();
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::PlanetoryHeadlessPlugin;
+    use bevy::app::App;
+
+    fn init_bank_and_mats(app: &mut App) {
+        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+        let unit_box = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+        let unit_cyl = meshes.add(Cylinder::new(0.5, 1.0));
+        let unit_cone = meshes.add(Cone::new(0.5, 1.0));
+        let unit_sphere = meshes.add(Sphere::new(0.5).mesh().uv(8, 6));
+        let ore_rock_mesh = meshes.add(build_ore_rock_mesh());
+        let dummy_std_mat = Handle::<StandardMaterial>::default();
+        let dummy_prop_mat = Handle::<StylizedPropMaterial>::default();
+        let mut item_mats = HashMap::new();
+        for &kind in ItemKind::ALL {
+            item_mats.insert(kind, dummy_prop_mat.clone());
+        }
+        let mut vein_mats = HashMap::new();
+        for kind in [
+            ResourceKind::IronOre,
+            ResourceKind::CopperOre,
+            ResourceKind::Coal,
+            ResourceKind::Stone,
+            ResourceKind::CrudeOil,
+        ] {
+            vein_mats.insert(kind, dummy_prop_mat.clone());
+        }
+        let bank = VisualAssetBank {
+            unit_box,
+            unit_cyl,
+            unit_cone,
+            unit_sphere,
+            ore_rock_mesh,
+            belt_mat: Handle::<BeltFlowMaterial>::default(),
+            steel_mat: dummy_prop_mat.clone(),
+            hazard_yellow_mat: dummy_prop_mat.clone(),
+            safety_orange_mat: dummy_prop_mat.clone(),
+            concrete_mat: dummy_prop_mat.clone(),
+            solar_blue_mat: dummy_prop_mat.clone(),
+            wood_trunk_mat: dummy_prop_mat.clone(),
+            foliage_mat: dummy_prop_mat.clone(),
+            led_green_mat: dummy_std_mat.clone(),
+            led_amber_mat: dummy_std_mat.clone(),
+            led_red_mat: dummy_std_mat.clone(),
+            led_idle_mat: dummy_std_mat.clone(),
+            orbital_glow_mat: dummy_prop_mat.clone(),
+            native_hut_mat: dummy_prop_mat.clone(),
+            campfire_mat: dummy_std_mat.clone(),
+            raider_mat: dummy_prop_mat.clone(),
+            rocket_body_mat: dummy_prop_mat.clone(),
+            plume_mat: dummy_std_mat.clone(),
+            rail_mat: dummy_prop_mat,
+            wake_mat: dummy_std_mat,
+            item_mats,
+            vein_mats,
+        };
+        app.insert_resource(bank);
+        app.init_resource::<SyncedVisualRegistry>();
+    }
+
+    #[test]
+    fn spawned_ore_rocks_and_trees_ground_within_embed_band_on_sloped_terrain() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin, PlanetoryHeadlessPlugin));
+        init_bank_and_mats(&mut app);
+        app.add_systems(Update, sync_world_visuals_system);
+        app.finish();
+        app.cleanup();
+
+        // Pick a sloped non-flat hillside site near player spawn so terrain radius varies noticeably across a vein.
+        let sloped_dir = {
+            let mut sim = app.world_mut().resource_mut::<SimWorldRes>();
+            let base = sim.world.player.dir;
+            let (east, north, _) = surface_basis(base);
+            let mut chosen = base;
+            let mut max_slope = 0.0_f64;
+            for ring in 1..=20 {
+                let d = (base
+                    + (east * f64::from(ring) * 14.0 + north * 22.0) / sim.world.config.radius)
+                    .normalize();
+                let s = sim.world.worldgen.sample_terrain(d);
+                let n = sim.world.worldgen.sample_terrain_normal(d);
+                let slope_deg = n.dot(d).clamp(-1.0, 1.0).acos().to_degrees();
+                if s.elevation > 2.0 && slope_deg > max_slope {
+                    max_slope = slope_deg;
+                    chosen = d;
+                }
+            }
+            sim.world.player.dir = chosen;
+            sim.world.player.pos = sim.world.worldgen.ground_position(chosen);
+            let test_vein = ResourceVein {
+                id: 777_001,
+                kind: ResourceKind::IronOre,
+                dir: chosen,
+                world_pos: sim.world.worldgen.ground_position(chosen),
+                radius: 7.5,
+                max_amount: 5000,
+            };
+            sim.world.factory.veins.insert(test_vein.id, test_vein);
+            chosen
+        };
+
+        app.update();
+
+        let rock_positions: Vec<DVec3> = {
+            let world_ref = app.world_mut();
+            let mut q_rocks = world_ref.query_filtered::<&WorldPos64, With<OreRockVisual>>();
+            q_rocks.iter(world_ref).map(|wp| wp.pos).collect()
+        };
+        let tree_positions: Vec<DVec3> = {
+            let world_ref = app.world_mut();
+            let mut q_trees = world_ref.query_filtered::<&WorldPos64, With<TreeVisual>>();
+            q_trees.iter(world_ref).map(|wp| wp.pos).collect()
+        };
+
+        let sim = app.world().resource::<SimWorldRes>();
+        let worldgen = &sim.world.worldgen;
+
+        assert!(
+            rock_positions.len() >= 8,
+            "expected multi-rock ore cluster around {sloped_dir:?}, got {}",
+            rock_positions.len()
+        );
+        for pos in rock_positions {
+            let r_dir = pos.normalize();
+            let terrain_r = worldgen.sample_terrain_radius(r_dir);
+            let delta = pos.length() - terrain_r;
+            assert!(
+                (-0.25..=0.02).contains(&delta),
+                "ore rock base out of [-0.25, +0.02] band at {r_dir:?}: delta={delta}"
+            );
+        }
+
+        for pos in tree_positions {
+            let t_dir = pos.normalize();
+            let terrain_r = worldgen.sample_terrain_radius(t_dir);
+            let delta = pos.length() - terrain_r;
+            assert!(
+                (-0.25..=0.02).contains(&delta),
+                "tree base out of [-0.25, +0.02] band at {t_dir:?}: delta={delta}"
+            );
+            assert!(
+                !tree_overlaps_any_vein(
+                    t_dir,
+                    sim.world.factory.veins.values(),
+                    sim.world.config.radius
+                ),
+                "spawned tree overlapped mineral vein"
+            );
+        }
+    }
+
+    #[test]
+    fn ore_rock_mesh_uses_indexed_smooth_normals_and_vertical_uv_gradient() {
+        let mesh = build_ore_rock_mesh();
+        let Some(bevy::mesh::Indices::U32(indices)) = mesh.indices() else {
+            panic!("ore rock mesh must use indexed triangle vertices for smooth shading");
+        };
+        assert!(!indices.is_empty());
+
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing ore rock positions");
+        };
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(normals)) =
+            mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            panic!("missing ore rock normals");
+        };
+        let Some(bevy::mesh::VertexAttributeValues::Float32x2(uvs)) =
+            mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("missing ore rock vertical UV coordinates");
+        };
+
+        assert_eq!(positions.len(), normals.len());
+        assert_eq!(positions.len(), uvs.len());
+        assert!(
+            positions.len() < indices.len(),
+            "smooth indexed ore mesh should share vertices instead of duplicating flat triangles"
+        );
+        for n in normals {
+            let len = Vec3::from_array(*n).length();
+            assert!((len - 1.0).abs() < 1e-4, "expected unit normal, got {len}");
+        }
+        let min_v = uvs.iter().map(|u| u[1]).fold(f32::INFINITY, f32::min);
+        let max_v = uvs.iter().map(|u| u[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_v - 0.0).abs() < 1e-4);
+        assert!((max_v - 1.0).abs() < 1e-4);
     }
 }

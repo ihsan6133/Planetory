@@ -93,7 +93,11 @@ pub fn compute_terrain_surface_weights(
 }
 
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0).max(1e-9)).clamp(0.0, 1.0);
+    let span = edge1 - edge0;
+    if span.abs() < 1e-12 {
+        return if x >= edge0 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / span).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -156,20 +160,20 @@ impl WorldGenerator {
         let base_seed = (config.seed & 0xFFFF_FFFF) as u32;
         let continent_noise = Fbm::<Simplex>::new(base_seed)
             .set_octaves(4)
-            .set_frequency(1.55)
-            .set_lacunarity(2.1)
-            .set_persistence(0.5);
+            .set_frequency(1.45)
+            .set_lacunarity(2.05)
+            .set_persistence(0.48);
         let detail_noise = Fbm::<Simplex>::new(base_seed.wrapping_add(101))
             .set_octaves(4)
-            .set_frequency(5.2)
+            .set_frequency(3.3)
             .set_lacunarity(2.0)
-            .set_persistence(0.45);
+            .set_persistence(0.42);
         let river_warp_noise = Fbm::<Simplex>::new(base_seed.wrapping_add(211))
             .set_octaves(3)
-            .set_frequency(2.8);
+            .set_frequency(2.1);
         let river_ridge_noise = Fbm::<Simplex>::new(base_seed.wrapping_add(307))
             .set_octaves(3)
-            .set_frequency(2.2);
+            .set_frequency(2.0);
         let moisture_noise = Fbm::<Simplex>::new(base_seed.wrapping_add(409))
             .set_octaves(3)
             .set_frequency(2.4);
@@ -190,45 +194,56 @@ impl WorldGenerator {
         &self.config
     }
 
-    /// Evaluates deterministic spherical terrain, winding rivers, and biome at unit direction `dir`.
+    /// Evaluates deterministic spherical terrain, domain-warped rolling hills, wide plateaus,
+    /// smoothly beveled river valleys, and biome at unit direction `dir`.
     #[must_use]
     pub fn sample_terrain(&self, dir: DVec3) -> TerrainSample {
         let d = dir.normalize_or_zero();
         let p = [d.x, d.y, d.z];
 
-        let continent = self.continent_noise.get(p);
-        let hills = self.detail_noise.get(p);
+        // Smooth spherical domain warp prevents grid bias and vertical cliff tearing.
+        let warp_dx = self.river_warp_noise.get([d.x + 2.3, d.y + 1.1, d.z + 4.7]);
+        let warp_dy = self.river_warp_noise.get([d.x + 6.1, d.y + 3.9, d.z + 0.5]);
+        let warp_dz = self.river_warp_noise.get([d.x + 1.7, d.y + 8.3, d.z + 2.9]);
+        let warped_dir = (d + DVec3::new(warp_dx, warp_dy, warp_dz) * 0.085).normalize();
+        let wp = [warped_dir.x, warped_dir.y, warped_dir.z];
 
-        // Base continental elevation: positive for continents, negative for ocean basins.
-        let mut elevation = continent * 62.0 + hills * 24.0 + 4.0;
-        if continent > 0.15 {
-            elevation += (continent - 0.15) * 48.0;
-        } else if continent < -0.1 {
-            elevation -= (-0.1 - continent) * 35.0;
+        let continent = self.continent_noise.get(wp);
+        let detail = self.detail_noise.get(wp);
+
+        // C1-smooth continental shelves, rolling hills, and beveled highland uplifts.
+        let highland_lift = smoothstep(0.10, 0.55, continent) * 34.0;
+        let basin_drop = smoothstep(-0.08, -0.55, continent) * 28.0;
+        let base_elev = continent * 52.0 + highland_lift - basin_drop + 6.0;
+
+        let detail_amp = 6.5 + 14.5 * smoothstep(10.0, 48.0, base_elev);
+        let mut elevation = base_elev + detail * detail_amp;
+
+        // Soften starter/lowland meadows into wide buildable plateaus between 8m and 22m.
+        let meadow_band =
+            smoothstep(5.0, 11.0, elevation) * (1.0 - smoothstep(19.0, 29.0, elevation));
+        elevation = elevation * (1.0 - 0.35 * meadow_band) + 14.0 * (0.35 * meadow_band);
+
+        // Domain-warped ridge zero-crossing carves beveled, eroded valley walls (zero 90-deg drops).
+        let river_warp = [
+            d.x + warp_dx * 0.16,
+            d.y + warp_dy * 0.16,
+            d.z + warp_dz * 0.16,
+        ];
+        let ridge = self.river_ridge_noise.get(river_warp).abs();
+        let canyon_profile = smoothstep(0.072, 0.012, ridge);
+        let river_land_env =
+            smoothstep(0.5, 4.5, elevation) * (1.0 - smoothstep(26.0, 46.0, elevation));
+        let river_mask = (canyon_profile * river_land_env).clamp(0.0, 1.0);
+        if river_mask > 0.0 {
+            let valley_carve = smoothstep(0.0, 0.85, river_mask);
+            let target_bed = -2.0;
+            elevation = elevation * (1.0 - valley_carve) + target_bed * valley_carve;
         }
         elevation = elevation.clamp(
             -self.config.max_terrain_height,
             self.config.max_terrain_height,
         );
-
-        // Domain-warped ridge zero-crossing carves winding rivers through mid-elevation landmasses.
-        let warp = [
-            d.x + self.river_warp_noise.get([d.x + 3.1, d.y, d.z]) * 0.18,
-            d.y + self.river_warp_noise.get([d.x, d.y + 5.7, d.z]) * 0.18,
-            d.z + self.river_warp_noise.get([d.x, d.y, d.z + 7.3]) * 0.18,
-        ];
-        let ridge = self.river_ridge_noise.get(warp).abs();
-        let river_band = (1.0 - (ridge / 0.045).min(1.0)).clamp(0.0, 1.0);
-        let river_mask = if elevation > 0.5 && elevation < 42.0 {
-            river_band
-        } else {
-            0.0
-        };
-        if river_mask > 0.05 {
-            let target_bed = -2.2;
-            let blend = (river_mask * 1.15).clamp(0.0, 1.0);
-            elevation = elevation * (1.0 - blend) + target_bed * blend;
-        }
 
         let moisture_raw = self.moisture_noise.get(p) * 0.5 + 0.5 + river_mask * 0.28;
         let moisture = moisture_raw.clamp(0.0, 1.0);
@@ -275,16 +290,20 @@ impl WorldGenerator {
     }
 
     /// Computes a smooth outward terrain surface normal at `dir` via central spherical differences
-    /// over `sample_terrain`, eliminating chunk-boundary seams and faceted shading.
+    /// (`~0.25m` tangent step) over `sample_terrain_radius`, eliminating faceted creases and seams.
     #[must_use]
     pub fn sample_terrain_normal(&self, dir: DVec3) -> DVec3 {
         let d = dir.normalize_or_zero();
         let (east, north, _) = surface_basis(d);
-        let eps = 2.5e-4;
-        let p_ep = self.ground_position((d + east * eps).normalize());
-        let p_em = self.ground_position((d - east * eps).normalize());
-        let p_np = self.ground_position((d + north * eps).normalize());
-        let p_nm = self.ground_position((d - north * eps).normalize());
+        let step_rad = 0.25 / self.config.radius.max(1.0);
+        let d_ep = (d + east * step_rad).normalize();
+        let d_em = (d - east * step_rad).normalize();
+        let d_np = (d + north * step_rad).normalize();
+        let d_nm = (d - north * step_rad).normalize();
+        let p_ep = d_ep * self.sample_terrain_radius(d_ep);
+        let p_em = d_em * self.sample_terrain_radius(d_em);
+        let p_np = d_np * self.sample_terrain_radius(d_np);
+        let p_nm = d_nm * self.sample_terrain_radius(d_nm);
         let te = p_ep - p_em;
         let tn = p_np - p_nm;
         let n = te.cross(tn).normalize_or_zero();
@@ -369,7 +388,7 @@ impl WorldGenerator {
                 trees.push(TreeInstance {
                     index: idx,
                     dir,
-                    world_pos: dir * (self.config.radius + sample.elevation),
+                    world_pos: dir * (self.sample_terrain_radius(dir) - 0.15),
                     height: h,
                     canopy_radius: r,
                 });
@@ -414,12 +433,19 @@ impl WorldGenerator {
                     id: base_chunk_id_num + local_v as u32,
                     kind,
                     dir,
-                    world_pos: dir * (self.config.radius + sample.elevation),
+                    world_pos: self.ground_position(dir),
                     radius: 5.5 + (rng.next_f64() as f32) * 4.5,
                     max_amount: amount,
                 });
             }
         }
+
+        // Prevent procedural trees from spawning inside resource vein perimeters.
+        trees.retain(|t| {
+            !veins.iter().any(|v| {
+                great_circle_distance(t.dir, v.dir, self.config.radius) <= f64::from(v.radius) + 1.8
+            })
+        });
 
         // 3. Procedural native humanoid settlement (rare deterministic placement).
         let settlement = self.maybe_generate_settlement(chunk_id, &mut rng, base_chunk_id_num);
@@ -504,12 +530,11 @@ impl WorldGenerator {
             .map(|(id, kind, e_off, n_off)| {
                 let offset = east * e_off + north * n_off;
                 let dir = (spawn_dir + offset / self.config.radius).normalize();
-                let elev = self.sample_terrain(dir).elevation.max(1.0);
                 ResourceVein {
                     id,
                     kind,
                     dir,
-                    world_pos: dir * (self.config.radius + elev),
+                    world_pos: self.ground_position(dir),
                     radius: 7.0,
                     max_amount: 8000,
                 }
@@ -670,5 +695,31 @@ mod tests {
             shore.shore > 0.75,
             "expected sandy shore weight, got {shore:?}"
         );
+    }
+
+    #[test]
+    fn generated_trees_avoid_veins_and_embed_below_terrain_radius() {
+        let cfg = PlanetConfig::default();
+        let worldgen = WorldGenerator::new(cfg);
+
+        for cid in ChunkId::all_chunks(cfg.chunks_per_face).take(128) {
+            let chunk = worldgen.generate_chunk(cid);
+            for tree in &chunk.trees {
+                let terrain_r = worldgen.sample_terrain_radius(tree.dir);
+                let delta = tree.world_pos.length() - terrain_r;
+                assert!(
+                    (-0.25..=0.02).contains(&delta),
+                    "tree base out of [-0.25, +0.02] band: delta={delta}"
+                );
+                for vein in &chunk.veins {
+                    let d = great_circle_distance(tree.dir, vein.dir, cfg.radius);
+                    assert!(
+                        d > f64::from(vein.radius) + 1.79,
+                        "tree overlapped vein {} at dist={d}",
+                        vein.id
+                    );
+                }
+            }
+        }
     }
 }

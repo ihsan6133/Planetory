@@ -6,8 +6,11 @@ use std::time::Duration;
 
 use avian3d::prelude::*;
 use bevy::{
+    camera::Exposure,
+    core_pipeline::tonemapping::Tonemapping,
     ecs::system::SystemParam,
     input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
+    pbr::{DistanceFog, FogFalloff},
     prelude::*,
     render::view::NoIndirectDrawing,
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
@@ -123,6 +126,23 @@ pub const fn should_capture_cursor(cursor_locked: bool, ui: &UiOverlayState) -> 
         || ui.show_controls_help
         || ui.inspected_building_id.is_some();
     cursor_locked && !any_menu_open
+}
+
+/// Applies cursor grab/visibility only on state transitions so Bevy's `Changed<CursorOptions>`
+/// does not trigger OS cursor re-grab syscalls every frame.
+pub fn sync_cursor_options(mut cursor_opts: Mut<'_, CursorOptions>, capture: bool) {
+    let desired_grab = if capture {
+        CursorGrabMode::Locked
+    } else {
+        CursorGrabMode::None
+    };
+    let desired_visible = !capture;
+    if cursor_opts.grab_mode != desired_grab {
+        cursor_opts.grab_mode = desired_grab;
+    }
+    if cursor_opts.visible != desired_visible {
+        cursor_opts.visible = desired_visible;
+    }
 }
 
 /// Smoothly damps `current` toward `target` using frame-rate-independent exponential decay.
@@ -299,8 +319,22 @@ pub fn setup_player_and_camera(
         .with_children(|parent| {
             parent.spawn((
                 Camera3d::default(),
+                // Disable MSAA (default 4x) to sustain 60+ FPS at 1440x860 on GTX 1650 DX12
+                // and avoid MSAA resolve interactions with egui overlay passes.
+                Msaa::Off,
                 // Work around wgpu-core 27 DX12 multi-draw-indirect stride assertion (32 vs 20).
                 NoIndirectDrawing,
+                Tonemapping::AcesFitted,
+                Exposure::BLENDER,
+                DistanceFog {
+                    color: Color::srgba(0.42, 0.66, 0.90, 0.85),
+                    falloff: FogFalloff::Linear {
+                        start: 120.0,
+                        end: 1150.0,
+                    },
+                    directional_light_color: Color::srgba(1.0, 0.85, 0.60, 0.25),
+                    directional_light_exponent: 8.0,
+                },
                 Projection::Perspective(PerspectiveProjection {
                     far: 40_000.0,
                     near: 0.15,
@@ -321,6 +355,7 @@ pub struct InputDevices<'w> {
     pub mouse_scroll: Res<'w, AccumulatedMouseScroll>,
     pub origin: Res<'w, FloatingOriginRes>,
     pub gizmos: Option<ResMut<'w, GizmoConfigStore>>,
+    pub egui_global: Option<ResMut<'w, bevy_egui::EguiGlobalSettings>>,
 }
 
 /// Grouped buffered gameplay action message writers.
@@ -330,6 +365,159 @@ pub struct ActionWriters<'w> {
     pub place: MessageWriter<'w, PlaceBuildingMsg>,
     pub belt: MessageWriter<'w, PlaceBeltMsg>,
     pub save: MessageWriter<'w, SparsePersistenceMsg>,
+}
+
+/// Resolves the default `ToolMode` matching an equipped hotbar item.
+#[must_use]
+pub fn tool_mode_for_hotbar_item(item: Option<planetory_sim::ItemKind>) -> ToolMode {
+    match item {
+        Some(planetory_sim::ItemKind::BeltConveyor) => ToolMode::BeltSpline,
+        Some(planetory_sim::ItemKind::Inserter) => ToolMode::InserterLink,
+        Some(planetory_sim::ItemKind::TrainTrack | planetory_sim::ItemKind::Locomotive) => {
+            ToolMode::RailRoute
+        }
+        Some(planetory_sim::ItemKind::CargoShip) => ToolMode::ShippingRoute,
+        Some(k) if BuildingKind::from_item(k).is_some() => ToolMode::BuildSelected,
+        _ => ToolMode::HarvestOrCombat,
+    }
+}
+
+/// Applies menu toggles (`E`/`Tab`/`I`/`F`/`Esc`/`L`/`F1`), quick tool switches (`Q`/`X`),
+/// and `1..9` hotbar selection or hotbar binding while the `'E'` menu is open.
+pub fn apply_menu_and_hotbar_keys(
+    keys: &ButtonInput<KeyCode>,
+    sim: &mut SimWorldRes,
+    control: &mut PlayerControlState,
+    ui: &mut UiOverlayState,
+) {
+    if keys.just_pressed(KeyCode::Escape)
+        && (ui.show_inventory
+            || ui.inspected_building_id.is_some()
+            || ui.show_logistics_dashboard
+            || ui.show_controls_help)
+    {
+        ui.show_inventory = false;
+        ui.inspected_building_id = None;
+        ui.show_logistics_dashboard = false;
+        ui.show_controls_help = false;
+        ui.selected_player_slot = None;
+        return;
+    }
+
+    // `E` toggles the Minecraft-style player Inventory & Crafting menu (`Tab` / `I` remain aliases).
+    // If a machine inspector window is currently open, `E` closes it cleanly.
+    if keys.just_pressed(KeyCode::KeyE) {
+        if ui.inspected_building_id.is_some() {
+            ui.inspected_building_id = None;
+        } else {
+            ui.show_inventory = !ui.show_inventory;
+            if !ui.show_inventory {
+                ui.selected_player_slot = None;
+            }
+        }
+    }
+
+    if keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::KeyI) {
+        ui.show_inventory = !ui.show_inventory;
+        if !ui.show_inventory {
+            ui.selected_player_slot = None;
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyL) {
+        ui.show_logistics_dashboard = !ui.show_logistics_dashboard;
+    }
+    if keys.just_pressed(KeyCode::F1) {
+        ui.show_controls_help = !ui.show_controls_help;
+    }
+
+    if !ui.egui_wants_keyboard && !ui.show_inventory {
+        if keys.just_pressed(KeyCode::KeyQ) {
+            control.tool_mode = ToolMode::HarvestOrCombat;
+            control.pending_start_dir = None;
+            control.pending_start_building = None;
+            sim.last_status_msg = "Tool: Mine / Harvest / Attack".into();
+        }
+        if keys.just_pressed(KeyCode::KeyX) {
+            control.pending_start_dir = None;
+            control.pending_start_building = None;
+            control.tool_mode = if control.tool_mode == ToolMode::Dismantle {
+                tool_mode_for_hotbar_item(
+                    sim.world
+                        .player
+                        .hotbar
+                        .get(sim.world.player.selected_hotbar)
+                        .copied()
+                        .flatten(),
+                )
+            } else {
+                ToolMode::Dismantle
+            };
+        }
+    }
+
+    // Hotbar selection keys 1..9 (or hotbar bind when an inventory slot is picked in the E menu).
+    let digit_keys = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    for (idx, &k) in digit_keys.iter().enumerate() {
+        if !keys.just_pressed(k) {
+            continue;
+        }
+        if ui.show_inventory
+            && let Some(sel_idx) = ui.selected_player_slot
+            && let Some(st) = sim
+                .world
+                .player
+                .inventory
+                .slots
+                .get(sel_idx)
+                .and_then(|s| s.stack)
+        {
+            sim.world.player.hotbar[idx] = Some(st.kind);
+            sim.last_status_msg = format!("Bound {} to Hotbar [{}]", st.kind.meta().name, idx + 1);
+            continue;
+        }
+        sim.world.player.selected_hotbar = idx;
+        control.pending_start_dir = None;
+        control.pending_start_building = None;
+        let item_opt = sim.world.player.hotbar.get(idx).copied().flatten();
+        control.tool_mode = tool_mode_for_hotbar_item(item_opt);
+    }
+}
+
+/// Applies `[F]` building inspection toggle around the aimed/player surface direction.
+pub fn handle_inspect_building_key(
+    keys: &ButtonInput<KeyCode>,
+    sim: &SimWorldRes,
+    control: &PlayerControlState,
+    ui: &mut UiOverlayState,
+) {
+    if !keys.just_pressed(KeyCode::KeyF) {
+        return;
+    }
+    if ui.inspected_building_id.is_some() {
+        ui.inspected_building_id = None;
+        return;
+    }
+    let inspect_dir = control.aim_dir.unwrap_or(sim.world.player.dir);
+    let planet = sim.world.config;
+    if let Some(bid) = sim
+        .world
+        .factory
+        .find_nearest_building(inspect_dir, 14.0, &planet)
+    {
+        ui.show_inventory = false;
+        ui.selected_player_slot = None;
+        ui.inspected_building_id = Some(bid);
+    }
 }
 
 /// Reads keyboard/mouse input, handles tool selection, cursor capture around menus,
@@ -353,16 +541,8 @@ pub fn handle_player_input_system(
     let belt_writer = &mut writers.belt;
     let save_writer = &mut writers.save;
 
-    // Toggle UI & physics debug collider overlay cleanly.
-    if keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::KeyI) {
-        ui.show_inventory = !ui.show_inventory;
-    }
-    if keys.just_pressed(KeyCode::KeyL) {
-        ui.show_logistics_dashboard = !ui.show_logistics_dashboard;
-    }
-    if keys.just_pressed(KeyCode::F1) {
-        ui.show_controls_help = !ui.show_controls_help;
-    }
+    apply_menu_and_hotbar_keys(keys, &mut sim, &mut control, &mut ui);
+
     if keys.just_pressed(KeyCode::F3)
         && let Some(ref mut store) = input.gizmos
     {
@@ -406,46 +586,29 @@ pub fn handle_player_input_system(
         };
     }
 
-    // Hotbar selection keys 1..9.
-    let digit_keys = [
-        KeyCode::Digit1,
-        KeyCode::Digit2,
-        KeyCode::Digit3,
-        KeyCode::Digit4,
-        KeyCode::Digit5,
-        KeyCode::Digit6,
-        KeyCode::Digit7,
-        KeyCode::Digit8,
-        KeyCode::Digit9,
-    ];
-    for (idx, &k) in digit_keys.iter().enumerate() {
-        if keys.just_pressed(k) {
-            sim.world.player.selected_hotbar = idx;
-            control.pending_start_dir = None;
-            control.pending_start_building = None;
-            if let Some(Some(item)) = sim.world.player.hotbar.get(idx) {
-                control.tool_mode = if *item == planetory_sim::ItemKind::BeltConveyor {
-                    ToolMode::BeltSpline
-                } else if *item == planetory_sim::ItemKind::Inserter {
-                    ToolMode::InserterLink
-                } else {
-                    ToolMode::BuildSelected
-                };
-            }
-        }
-    }
-
-    // Capture/lock cursor during gameplay and release it whenever any egui menu is open.
-    let capture = should_capture_cursor(control.cursor_locked, &ui);
-    let Ok((window, mut cursor_opts)) = q_window.single_mut() else {
+    // Capture/lock cursor during focused gameplay and release it whenever any egui menu opens or window blurs/minimizes.
+    let Ok((window, cursor_opts)) = q_window.single_mut() else {
         return;
     };
-    if capture {
-        cursor_opts.grab_mode = CursorGrabMode::Locked;
-        cursor_opts.visible = false;
-    } else {
-        cursor_opts.grab_mode = CursorGrabMode::None;
-        cursor_opts.visible = true;
+    let capture = should_capture_cursor(control.cursor_locked, &ui)
+        && window.focused
+        && window.resolution.physical_width() > 0
+        && window.resolution.physical_height() > 0;
+    sync_cursor_options(cursor_opts, capture);
+    if let Some(ref mut egui_global) = input.egui_global {
+        let want_egui_pointer = !capture;
+        if egui_global.enable_cursor_icon_updates != want_egui_pointer {
+            egui_global.enable_cursor_icon_updates = want_egui_pointer;
+            egui_global
+                .input_system_settings
+                .run_write_window_pointer_moved_messages_system = want_egui_pointer;
+            egui_global
+                .input_system_settings
+                .run_write_pointer_button_messages_system = want_egui_pointer;
+            egui_global
+                .input_system_settings
+                .run_write_mouse_wheel_messages_system = want_egui_pointer;
+        }
     }
 
     // Accumulate horizontal yaw around `local_up` and clamped vertical pitch when captured or RMB-dragging.
@@ -491,20 +654,8 @@ pub fn handle_player_input_system(
         }
     }
 
-    // Inspect nearest building with `E`.
-    if keys.just_pressed(KeyCode::KeyE) {
-        let inspect_dir = control.aim_dir.unwrap_or(sim.world.player.dir);
-        let radius = sim.world.config;
-        if let Some(bid) = sim
-            .world
-            .factory
-            .find_nearest_building(inspect_dir, 14.0, &radius)
-        {
-            ui.inspected_building_id = Some(bid);
-        } else {
-            ui.inspected_building_id = None;
-        }
-    }
+    // Inspect nearest building with `F`.
+    handle_inspect_building_key(keys, &sim, &control, &mut ui);
 
     // Primary Left-Click world action (only when UI isn't capturing pointer).
     if mouse_buttons.just_pressed(MouseButton::Left)
@@ -1306,5 +1457,120 @@ mod tests {
             filtered_gentle.dot(east) > 9.9,
             "expected 35 deg slope to stay climbable, got {filtered_gentle:?}"
         );
+    }
+
+    #[test]
+    fn key_e_toggles_inventory_crafting_menu_and_esc_closes_overlays() {
+        let mut keys = ButtonInput::<KeyCode>::default();
+        let mut sim = SimWorldRes::default();
+        let mut control = PlayerControlState::default();
+        let mut ui = UiOverlayState::default();
+
+        // Press E -> opens the 'E' Inventory & Crafting menu.
+        keys.press(KeyCode::KeyE);
+        apply_menu_and_hotbar_keys(&keys, &mut sim, &mut control, &mut ui);
+        assert!(ui.show_inventory);
+        assert!(!should_capture_cursor(control.cursor_locked, &ui));
+
+        // Pressing E again closes it and clears slot selection.
+        ui.selected_player_slot = Some(3);
+        keys.release(KeyCode::KeyE);
+        keys.clear();
+        keys.press(KeyCode::KeyE);
+        apply_menu_and_hotbar_keys(&keys, &mut sim, &mut control, &mut ui);
+        assert!(!ui.show_inventory);
+        assert_eq!(ui.selected_player_slot, None);
+        assert!(should_capture_cursor(control.cursor_locked, &ui));
+
+        // Opening E menu + pressing Escape closes all overlays cleanly.
+        ui.show_inventory = true;
+        ui.show_logistics_dashboard = true;
+        keys.clear();
+        keys.press(KeyCode::Escape);
+        apply_menu_and_hotbar_keys(&keys, &mut sim, &mut control, &mut ui);
+        assert!(!ui.show_inventory);
+        assert!(!ui.show_logistics_dashboard);
+    }
+
+    #[test]
+    fn hotbar_digits_select_tool_or_bind_selected_inventory_slot_in_e_menu() {
+        let mut keys = ButtonInput::<KeyCode>::default();
+        let mut sim = SimWorldRes::default();
+        let mut control = PlayerControlState::default();
+        let mut ui = UiOverlayState::default();
+
+        // Pressing Q switches to hand/mine mode; pressing Digit6 selects BeltConveyor -> BeltSpline.
+        keys.press(KeyCode::KeyQ);
+        apply_menu_and_hotbar_keys(&keys, &mut sim, &mut control, &mut ui);
+        assert_eq!(control.tool_mode, ToolMode::HarvestOrCombat);
+
+        keys.clear();
+        keys.press(KeyCode::Digit6);
+        apply_menu_and_hotbar_keys(&keys, &mut sim, &mut control, &mut ui);
+        assert_eq!(sim.world.player.selected_hotbar, 5);
+        assert_eq!(control.tool_mode, ToolMode::BeltSpline);
+
+        // When E menu is open with a selected inventory slot, Digit9 binds that item into slot 9.
+        ui.show_inventory = true;
+        let expected_kind = sim.world.player.inventory.slots[0].stack.unwrap().kind;
+        ui.selected_player_slot = Some(0);
+        keys.clear();
+        keys.press(KeyCode::Digit9);
+        apply_menu_and_hotbar_keys(&keys, &mut sim, &mut control, &mut ui);
+        assert_eq!(sim.world.player.hotbar[8], Some(expected_kind));
+    }
+
+    #[test]
+    fn sync_cursor_options_only_marks_changed_when_capture_state_transitions() {
+        #[derive(Resource, Default)]
+        struct DesiredCapture(bool);
+
+        #[derive(Resource, Default)]
+        struct CursorChangedCount(u32);
+
+        fn apply_cursor(
+            desired: Res<DesiredCapture>,
+            mut q: Query<&mut CursorOptions, With<PrimaryWindow>>,
+        ) {
+            if let Ok(opts) = q.single_mut() {
+                sync_cursor_options(opts, desired.0);
+            }
+        }
+
+        fn count_cursor_changes(
+            mut count: ResMut<CursorChangedCount>,
+            q_changed: Query<Entity, (With<PrimaryWindow>, Changed<CursorOptions>)>,
+        ) {
+            count.0 += q_changed.iter().count() as u32;
+        }
+
+        let mut app = App::new();
+        app.insert_resource(DesiredCapture(false));
+        app.insert_resource(CursorChangedCount::default());
+        app.world_mut()
+            .spawn((Window::default(), CursorOptions::default(), PrimaryWindow));
+        app.add_systems(Update, (apply_cursor, count_cursor_changes).chain());
+
+        // Settle initial spawn Added/Changed tick before testing capture transitions.
+        app.update();
+        app.world_mut().resource_mut::<CursorChangedCount>().0 = 0;
+
+        // Tick 2 transitions None->Locked: Changed<CursorOptions> fires once.
+        app.world_mut().resource_mut::<DesiredCapture>().0 = true;
+        app.update();
+        assert_eq!(app.world().resource::<CursorChangedCount>().0, 1);
+
+        // Tick 3 keeps capture=true: Changed<CursorOptions> must NOT fire repeatedly.
+        app.update();
+        assert_eq!(app.world().resource::<CursorChangedCount>().0, 1);
+
+        // Tick 4 transitions Locked->None: Changed<CursorOptions> fires once more.
+        app.world_mut().resource_mut::<DesiredCapture>().0 = false;
+        app.update();
+        assert_eq!(app.world().resource::<CursorChangedCount>().0, 2);
+
+        // Tick 5 keeps capture=false: Changed<CursorOptions> must stay silent.
+        app.update();
+        assert_eq!(app.world().resource::<CursorChangedCount>().0, 2);
     }
 }
